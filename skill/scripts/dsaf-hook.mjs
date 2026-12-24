@@ -385,7 +385,9 @@ export function projectLessAsScss(raw, { blankVarDefs = false } = {}) {
       // Mixin and namespace calls (`.m();`, `#ns > .m() !important;`), `&:extend(...)`, and statement-level calls
       // (`each(@list, { ... });`) are not declarations.
       if (/^[.#&]/.test(txt) || /^[A-Za-z_-][\w-]*\s*\(/.test(txt)) {
-        blank(f, withTerm);
+        // The start of a mixin call stays, so that the rule can be told from one that sets nothing (see hasOpenBody).
+        blank(/^[.#][\w-]/.test(txt) && term === ";" ? f + 2 : f, withTerm);
+        if (out[f] !== " " && term === ";") out[e] = ";";
         return { masked: false, isMixinDef: false, hasCss: false };
       }
       return { masked: false, isMixinDef: false, hasCss: true };
@@ -5221,15 +5223,17 @@ function twAltFocusIndicatorCovers(alt, rem) {
  */
 function blankUnchangedTwFocus(texts) {
   if (!texts.some((text) => /focus/i.test(text))) return texts;
-  const all = texts.flatMap((text, at) => scanTwTokensWithOffsets(text).map(({ tok, index }) => ({ at, index, tok, look: twLook(tok), ...splitTailwindVariants(tok) }))).filter((t) => t.look && LOOK_PROP_RE.test(t.look.key));
+  const all = texts.flatMap((text, at) => scanTwTokensWithOffsets(text).map(({ tok, index }) => ({ at, index, tok, look: twLook(tok), isImportant: /(?:^|:)!|!$/.test(tok), ...splitTailwindVariants(tok) }))).filter((t) => t.look && LOOK_PROP_RE.test(t.look.key));
   const isPlain = (t) => t.relScope === null && t.targetPrefixes.size === 0;
   const states = new Set([""]);
   const atRest = [];
+  const focusLooks = []; // also those that draw nothing
   const focus = [];
   for (const t of all) {
     const conds = [...t.condPrefixes];
     if (conds.some((c) => TW_ALT_FOCUS_STATE_COND_RE.test(c))) return texts;
     if (t.focusKind !== null) {
+      if (isPlain(t) && conds.length === 0) focusLooks.push(t.look);
       if (isInvisibleTwFocusUtility(t.tok) || isInvisibleTwBgCore(t.look.core) || isTwOutlineRemoval(t.tok)) continue;
       if (!isPlain(t) || conds.length > 0) return texts;
       focus.push(t);
@@ -5237,15 +5241,22 @@ function blankUnchangedTwFocus(texts) {
       const state = conds[0] || "";
       if (state && !/^(?:aria|data)-(?!\[?disabled)/.test(state)) continue;
       states.add(state);
-      atRest.push({ state, ...t.look });
+      atRest.push({ state, isImportant: t.isImportant, ...t.look });
     }
   }
+  const restOf = (key, state) => {
+    const alike = atRest.filter((r) => r.key === key);
+    const own = alike.filter((r) => r.state === state);
+    return own.length > 0 ? own : alike.filter((r) => r.state === "");
+  };
+  // A border color on a border that the focus leaves without a width shows nothing, nor does a width on a transparent border.
+  const isHiddenBorder = (key, state) =>
+    key.startsWith("tw:border:") && !isTwBorderSeen(key, (part, side) => [focusLooks, atRest.filter((r) => r.state === state), atRest.filter((r) => r.state === "")].map((looks) => twBorderCore(looks, part, side)).find(Boolean) ?? (part === "w" ? "border-0" : undefined));
   const isSame = (state) =>
-    focus.every(({ look }) => {
-      const alike = atRest.filter((r) => r.key === look.key);
-      const own = alike.filter((r) => r.state === state);
-      const given = own.length > 0 ? own : alike.filter((r) => r.state === "");
-      return given.length > 0 && given.every((r) => r.core === look.core);
+    focus.every(({ look, isImportant }) => {
+      if (isHiddenBorder(look.key, state)) return true;
+      const given = restOf(look.key, state);
+      return given.length > 0 && given.every((r) => r.core === look.core || (r.isImportant && !isImportant));
     });
   if (focus.length === 0 || ![...states].some(isSame)) return texts;
   return texts.map((text, at) => focus.filter((t) => t.at === at).reduce((out, t) => out.slice(0, t.index) + " ".repeat(t.tok.length) + out.slice(t.index + t.tok.length), text));
@@ -10510,6 +10521,8 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
   const events = [];
   if (applyStmts.length > 0) {
     const nonOutlineEntries = [];
+    // What the element has at rest. A rule on the focus does not tell it: there can be a border that takes the color of the focus.
+    const restTokens = isFocusSelector || ["t", "r", "b", "l"].some((side) => ["width", "style"].every((c) => (borderTuple.sides?.[side] || borderTuple)[c].state === "visible")) ? ["border-[0.0625rem]"] : [];
     const extBorderImpSet = new Set(options.borderImportantSuppressedProps || []);
     const extBorderNormSet = new Set(options.borderSuppressedProps || []);
     const borderUnrecoverable = (options.borderUnrecoverableProps || []).length > 0;
@@ -10577,9 +10590,11 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
               (reqHasFocusKind === "has-focus" &&
                 info.focusKind === "focus-within" &&
                 isHasFocusDescendantOnly(reqRemovalInfo?.hasInner))));
+        if (!isFocusSelector && info.focusKind === null) restTokens.push(rawTok);
         if (!coversFocus) continue;
         if (!isKiller && isBorderUtil && rb) {
-          if (borderUnrecoverable) continue;
+          const isColorLost = !rb.setsWidth && !tokHasImp && expandBorderSideChars(rb.side).every((side) => (borderTuple.sides?.[side] || borderTuple).color.imp); // `border-color: red !important`
+          if (borderUnrecoverable || isColorLost) continue;
           nonOutlineEntries.push({ tok, isBorderCand: true, appStart: candOff, tokHasImp, tokSpec, rb });
         } else if (isKiller && isShadowFamily) {
           nonOutlineEntries.push({
@@ -10802,7 +10817,7 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
     if (isFocusSelector && !splitTailwindVariants(reqRemovalTok).focusKind) {
       reqRemovalTok = `focus-visible:${reqRemovalTok}`;
     }
-    if (nonOutlineTwTokens.length > 0 && !analyzeTailwindOutline(`${reqRemovalTok} ${nonOutlineTwTokens.join(" ")}`).naked) {
+    if (nonOutlineTwTokens.length > 0 && !analyzeTailwindOutline(`${reqRemovalTok} ${nonOutlineTwTokens.join(" ")}`, "", restTokens.join(" ")).naked) {
       return true;
     }
   }
@@ -11762,17 +11777,18 @@ const FOCUS_BG_NO_DRAW_RE = /^(?:transparent|inherit|initial|unset|revert|revert
 const FOCUS_BG_NON_COLOR_KW_RE =
   /^(?:none|repeat|repeat-x|repeat-y|no-repeat|space|round|scroll|fixed|local|top|bottom|left|right|center|auto|cover|contain|border-box|padding-box|content-box|text|[-+]?[\d.]+[a-z%]*)$/i;
 const FOCUS_BG_COLOR_FN_RE = /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark|var)\(/i;
-/** The declarations of a rule body itself: nested blocks and quoted texts are blanked, each character keeps its place. */
+// A variable, an interpolation or a function of SCSS or Less: it can be a color, as far as the file tells.
+const UNTOLD_COLOR_RE = /^(?:[\w-]+\.)?\$|^@|^#\{|^(?!(?:-\w+-)?(?:url|image|image-set|element|cross-fade|paint|calc|min|max|clamp|env|[\w-]*gradient)\()[a-z][\w.-]*\(/i;
+/** The declarations of a rule body itself: nested blocks and quoted texts are blanked, each character keeps its place. `#{$a}` stays. */
 function topLevelCssDeclText(body) {
   const masked = maskCssQuotedStringsPreservingLines(String(body || ""));
-  let out = "";
   let depth = 0;
-  for (const c of masked) {
+  return masked.replace(/#\{[^{};]*\}|[^]/g, (c) => {
     if (c === "{") depth++;
-    out += depth > 0 && c !== "\n" ? " ".repeat(c.length) : c;
+    const kept = depth > 0 ? c.replace(/[^\n]/g, " ") : c;
     if (c === "}" && depth > 0) depth--;
-  }
-  return out;
+    return kept;
+  });
 }
 function lastTopLevelBackgroundDecl(body) {
   return memoSelectorCall(lastTopLevelBackgroundDeclUncached, String(body || ""));
@@ -11809,6 +11825,7 @@ function backgroundDeclDrawsColor(decl) {
       /^#[0-9a-f]{3,8}$/i.test(t) ||
       /^currentcolor$/i.test(t) ||
       FOCUS_BG_COLOR_FN_RE.test(t) ||
+      UNTOLD_COLOR_RE.test(t) ||
       (/^[a-z]+$/i.test(t) && !FOCUS_BG_NO_DRAW_RE.test(t) && !FOCUS_BG_NON_COLOR_KW_RE.test(t))
   );
 }
@@ -11889,6 +11906,7 @@ export function hasFocusBackgroundIndicator(body, selector = "", siblingBlocks =
   for (const o of sameSel.length > 0 ? sameSel : [null]) {
     const oConds = Array.isArray(o?.conditions) ? o.conditions : [];
     const d = lastTopLevelBackgroundDecl(o === null || o === blk ? body : o.body);
+    if (!d && o === blk && lastTopLevelBackgroundDecl(blk?.body)) return false; // blank in `body`: it shows no focus
     if (!d) continue;
     if (!oConds.every((c) => focusConds.has(c))) {
       if (!backgroundDeclDrawsColor(d)) return false;
@@ -12233,15 +12251,16 @@ const SCROLL_DECL_RE = /(?<![\w-])overflow(?:-?(?:x|y|inline|block))?["']?\s*:\s
 // variant that the file styles (`.x.selected` for `.x:focus`). A value that the file does not tell counts as a change.
 const LOOK_DECL_RE = /(?<![\w$@-])([a-z-]+)\s*:(?!:)\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi;
 const LOOK_SIDES = { "": "trbl", top: "t", right: "r", bottom: "b", left: "l", inline: "lr", block: "tb", "inline-start": "l", "inline-end": "r", "block-start": "t", "block-end": "b" };
-const BORDER_STYLE_KW_RE = /^(?:none|hidden|solid|dashed|dotted|double|groove|ridge|inset|outset)$/i;
+const BORDER_STYLE_KW_RE = /^(?:none|hidden|auto|solid|dashed|dotted|double|groove|ridge|inset|outset)$/i;
 const BORDER_WIDTH_RE = /^(?:thin|medium|thick|[-+]?[\d.]+[a-z]*|(?:calc|min|max|clamp)\(.*)$/i;
-// The value comes from an expression or a mixin, so the text does not tell it.
-const UNTOLD_VALUE_RE = /#\{|\$_(?![\w-])|var\(--_\)/;
-const OPEN_BODY_RE = /@(?:include|extend|mixin)\b|(?:^|[;{}\s])[.#][\w-]+(?:\(\s*\))?\s*;/;
+// The value comes from an expression or a mixin, so the text does not tell it. A unit alone (`px`) stood behind an expression.
+const UNTOLD_VALUE_RE = /#\{|\$_(?![\w-])|var\(--_\)|(?:^|\s)(?:px|r?em|%)(?=\s|$)/;
+/** A mixin, an `@extend` or a property from an interpolation. Nested rules are blank here, so a statement that starts as a selector is a mixin call of Less. */
+const hasOpenBody = (body) => /@(?:include|extend)\b|(?:^|;)\s*(?:[.#][\w-]|#\{)/.test(topLevelCssDeclText(body));
 const splitValue = (value) => String(value).match(/(?:[^\s()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))+/g) || [];
 const valueKey = (value) =>
   splitValue(value)
-    .map((part) => (/^[-+]?0(?:\.0+)?(?:px|r?em)$/i.test(part) ? "0" : /^[-+]?(?:\d+\.?|\d*\.\d+)(?:[a-z]+|%)?$/i.test(part) ? parseFloat(part) + part.replace(/^[-+\d.]+/, "").toLowerCase() : /--|[$@]/.test(part) ? part.replace(/\s+/g, "") : focusBackgroundColorKey(part)))
+    .map((part) => (STATIC_ZERO_CSS_LEN_SIGNED_RE.test(part) || hasProvablyZeroMathLength(part) ? "0" : /^[-+]?(?:\d+\.?|\d*\.\d+)(?:[a-z]+|%)?$/i.test(part) ? parseFloat(part) + part.replace(/^[-+\d.]+/, "").toLowerCase() : /--|[$@]/.test(part) ? part.replace(/\s+/g, "") : focusBackgroundColorKey(part)))
     .join(" ");
 
 /** The declarations of a rule body that can show a state: `[{ prop, value, imp, start, end }]`, a border by side and component. */
@@ -12256,17 +12275,17 @@ function lookDeclsUncached(body) {
     const raw = m[2].replace(/!\s*important\b/gi, "").trim();
     const at = { imp: raw.length < m[2].trim().length, start: m.index, end: m.index + m[0].length };
     const add = (prop, value) => out.push({ name: cssDeclPropName(name), prop, value: value === undefined || UNTOLD_VALUE_RE.test(raw) ? null : value, ...at });
-    const border = /^border(?:-([a-z-]*?))?(?:-?(width|style|color))?$/.exec(name);
-    if (!border || LOOK_SIDES[border[1] || ""] === undefined) {
+    const border = /^(?:border(?:-([a-z-]*?))?|outline)(?:-?(width|style|color))?$/.exec(name);
+    const sides = name.startsWith("outline") ? ["outline"] : [...(LOOK_SIDES[border?.[1] || ""] || "")].map((side) => `border-${side}`);
+    if (!border || sides.length === 0) {
       if (name) add(name === "background-color" ? "background" : name, valueKey(raw));
       continue;
     }
-    const sides = LOOK_SIDES[border[1] || ""];
     const parts = splitValue(raw);
     if (border[2]) {
-      [...sides].forEach((side, i) => {
+      sides.forEach((side, i) => {
         const value = sides.length === 4 ? parts[i] ?? parts[i - 2] ?? parts[0] : parts[i] ?? parts[0];
-        add(`border-${side}-${border[2]}`, valueKey(value));
+        add(`${side}-${border[2]}`, valueKey(value));
       });
       continue;
     }
@@ -12277,10 +12296,12 @@ function lookDeclsUncached(body) {
       else return true;
       return false;
     });
-    // `1px solid var(--c)`: what is left over is the colour. Several unknown parts (`var(--w) solid var(--c)`) keep their text.
+    // `1px solid var(--c)`: what is left over is the colour. Several unknown parts (`var(--w) solid var(--c)`), or one that can be more
+    // than a colour (`2px var(--b)`), keep their text.
     if (rest.length === 1) given.color = valueKey(rest[0]);
+    const isTold = rest.length === 0 || (rest.length === 1 && /^(?:#|[a-z]+$)/i.test(rest[0]) && !CSS_WIDE_RE.test(rest[0]));
     const initial = { width: "medium", style: "none", color: "currentcolor" };
-    for (const side of sides) for (const kind of ["width", "style", "color"]) add(`border-${side}-${kind}`, given[kind] ?? (rest.length > 0 ? valueKey(raw) : initial[kind]));
+    for (const side of sides) for (const kind of ["width", "style", "color"]) add(`${side}-${kind}`, given[kind] ?? (isTold ? initial[kind] : valueKey(raw)));
   }
   for (const stmt of extractAtApplyStatements(text)) {
     for (const { tok, index } of scanTwTokensWithOffsets(text.slice(stmt.bodyStart, stmt.bodyEnd))) {
@@ -12303,23 +12324,34 @@ function blankDecls(body, decls) {
   return out + body.slice(at);
 }
 
+/** The utility that sets the width (`w`), style (`s`) or color (`c`) of one side of the border: the last one for the fewest sides. */
+function twBorderCore(looks, part, side) {
+  let best = null;
+  for (const { key, core } of looks) {
+    const [, family, at, of] = key.split(":");
+    const sides = family === "border" && of === part ? expandBorderSideChars(at) : [];
+    if (core && sides.includes(side) && (!best || sides.length <= best.sides.length)) best = { core, sides };
+  }
+  return best?.core;
+}
+const isTwBorderSeen = (key, coreOf) => expandBorderSideChars(key.split(":")[2]).some((side) => ["w", "s", "c"].every((part) => !isInvisibleTwFocusUtility(coreOf(part, side) || "border")));
 /** `{ key, core }` of a Tailwind utility. Utilities with one key set the same thing; one that LOOK_PROP_RE does not read has a key of its own. */
 function twLook(tok) {
   const parts = splitTwTokenParts(tok);
   if (!parts.valid) return null;
   const core = parts.core.replace(/^!+|!+$/g, "");
   const line = classifyTwRingOrBorder(tok);
-  if (line) return { core, key: `tw:${line.family}:${line.side}:${line.setsWidth || line.killsWidth ? "w" : ""}${line.setsStyle || line.killsStyle ? "s" : ""}${line.setsColor || line.killsColor ? "c" : ""}` };
+  if (line) return { core, key: `tw:${line.family}:${line.side}:${/^border-(?:\w+-)?(?:solid|dashed|dotted|double|hidden|none)$/.test(core) ? "s" : line.setsWidth || line.killsWidth ? "w" : "c"}` };
   if (/^underline$/i.test(core)) return { core, key: "tw:underline" };
   return { core, key: isTwColorUtilityCore(core, new Set(["bg"])) ? "tw:bg" : `tw:=${core}` };
 }
 
-const STATE_PSEUDO_RE = /(?<!\\):(?:focus(?:-visible|-within)?|hover|active)(?![\w-])/gi;
 const HOVER_ONLY_RE = /^(?!.*(?<!\\):active(?![\w-])).*(?<!\\):hover(?![\w-])/is;
 const FOCUS_PSEUDO_RE = /(?<!\\):focus(?:-visible|-within)?(?![\w-])/i;
 /**
- * The element that one selector is about, without its state: `{ simple, pseudo, around, isFocus, isWithin, isHover, isRestOnly, isEnabledOnly, isDisabled }`.
+ * The element that one selector is about, without its focus: `{ simple, pseudo, around, isFocus, isWithin, isHover, isRestOnly, isEnabledOnly, isDisabled }`.
  * `simple` holds the simple selectors of the subject, `around` the compounds before it, the nearest first, with their combinators.
+ * `:hover` and `:active` are simple selectors as any other: `.x:hover:focus` is the hovered `.x`, and its rest is the hover alone.
  */
 function selectorElement(selector) {
   return memoSelectorCall(selectorElementUncached, String(selector || ""));
@@ -12341,7 +12373,7 @@ function selectorElementUncached(selector) {
     plain = plain.replace(/(?<!\\):(?:is|where)\(\s*([^(),\s>+~]*)\s*\)/gi, "\x01$1");
   }
   // `.x :focus` is any element in `.x`.
-  const { segs, combs } = splitSelectorChain(plain.replace(/(^|[\s>+~])\x01*(?=:)/g, "$1*").replace(STATE_PSEUDO_RE, ""));
+  const { segs, combs } = splitSelectorChain(plain.replace(/(^|[\s>+~])\x01*(?=:)/g, "$1*").replace(new RegExp(FOCUS_PSEUDO_RE, "gi"), ""));
   const simpleOf = (compound) => new Set((compound.match(/::?[\w-]+(?:\((?:[^()]|\([^()]*\))*\))?|\[[^\]]*\]|[.#]?(?:\\.|[\w-]|[^\x00-\x7f])+/g) || []).map((part) => (DISABLED_CSS_SELECTOR_RE.test(part) ? ":disabled" : part.startsWith("[") ? part.replace(/["'\s]/g, "") : part)));
   const all = [...simpleOf(segs[segs.length - 1] || "")];
   const isPart = (part) => part.startsWith("::") || /^:(?:before|after|placeholder)/.test(part);
@@ -12379,18 +12411,29 @@ function isRuleFor(rule, el) {
 }
 
 const NO_LOOK_RE = /^(?:none|hidden|0|transparent|initial|inherit|unset|revert|revert-layer)$/i;
-/** Is there something to see of a property? `look` holds the declaration of each one: a border side needs its three parts. */
+/** Is there something to see of a property? `look` holds the declaration of each one: a border side and an outline need their three parts. */
 function isDrawn(prop, look) {
-  const side = /^border-[trbl]-/.exec(prop)?.[0];
+  if (prop === "outline-offset") return false;
+  const side = /^(?:border-[trbl]|outline)-/.exec(prop)?.[0];
+  if (prop.startsWith("tw:border:")) return isTwBorderSeen(prop, (part, at) => twBorderCore([...look].map(([key, d]) => ({ key, core: d.value })), part, at));
   return (side ? ["width", "style", "color"].map((part) => side + part).filter((name) => look.has(name)) : [prop]).every((name) => {
     const { value } = look.get(name);
-    if (name === "outline" && /^revert/.test(value)) return true; // the ring of the browser
+    if (side === "outline-" && /^revert/.test(value)) return true; // the ring of the browser
+    if (value !== null && name === "box-shadow") return splitTopLevelCommas(value).some(isBoxShadowLayerVisible);
     return value === null || !(name.startsWith("tw:") ? isInvisibleTwFocusUtility(value) || isInvisibleTwBgCore(value) : NO_LOOK_RE.test(value) || hasZeroAlphaColor(value));
   });
 }
+const withoutPointer = (simple) => new Set([...simple].filter((part) => !/^:(?:.*:)?(?:hover|active)(?![\w-])/.test(part))); // nor `:has(svg:hover)`
 // A class or an attribute that a script sets for the time of a focus, a hover or a drag tells the state itself.
 const POINTER_OR_FOCUS_NAME_RE = /focus|hover|drag|grab|(?:^|[^a-z])over(?![a-z])|^\[data-(?:active|pressed)(?![\w-])/i;
-const isVariantOf = (variant, el) => hasAllOf(el.simple, variant.simple) && [...variant.simple].every((part) => el.simple.has(part) || (/^[.#[\w]/.test(part) && !POINTER_OR_FOCUS_NAME_RE.test(part)));
+const isTag = (part) => /^[a-z]/i.test(part);
+/** What a variant of the element has to repeat: the classes, ids and attributes, or a tag alone. `.x.on` is a variant of `button.x`. */
+const ownParts = (el) => {
+  const own = withoutPointer(el.simple);
+  const named = new Set([...own].filter((part) => !isTag(part)));
+  return named.size > 0 ? named : own;
+};
+const isVariantOf = (variant, el) => hasAllOf(ownParts(el), variant.simple) && new Set([...variant.simple, ...el.simple].filter(isTag)).size < 2 && [...variant.simple].every((part) => el.simple.has(part) || (/^[.#[\w]/.test(part) && !POINTER_OR_FOCUS_NAME_RE.test(part)));
 const LOOK_PROP_RE = /^(?:border-[trbl]-|box-shadow$|background$|outline|tw:(?!=))/;
 const MAX_REST_VARIANTS = 256; // of one element
 const MAX_SPLIT_LIST = 64; // selectors, as many as badBranches() judges one by one
@@ -12437,34 +12480,32 @@ const computeScopedSpecificity = (sel, blk = null) => {
  * Compares states with rest for the rule blocks of one file. `restOf(el, conds)` gives the value and the rule of each property that
  * can be read, `isUnchanged(selector, conds)` tells that a focus on the element of `selector`, or on one of its variants, changes
  * nothing. A variant is the same subject with more classes, ids or attributes, when the file styles it.
- * `hoverOf(el, conds)` gives the look of a disabled element under the pointer (`now`), and the look that the hover rules give the same
- * element when it is enabled (`enabled`), with a guard or without one.
+ * `hoverOf(el, conds)` gives the look of a hovered disabled element without the pointer (`rest`) and with it (`now`), and the look that
+ * the hover rules give the same element when it is enabled (`enabled`), with a guard or without one.
  * `isShown(selector, conds)` tells the opposite for certain: each rule that can touch the element is read, and all of them leave a
  * focus style. False when one of them cannot be compared.
  */
 function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_RE.test(prop), otherFiles = [] } = {}) {
-  const kinds = { rest: new Map(), focus: new Map(), hover: new Map(), other: new Map() }; // other: only isShown() asks for these, as rules it cannot compare
+  const kinds = { rest: new Map(), focus: new Map(), other: new Map() }; // other: only isShown() asks for these, as rules it cannot compare
   const focusProps = new Set(); // custom properties that a focus rule sets: a value that uses one changes with it
-  let order = 0;
+  let count = 0;
   for (const blk of [...otherFiles, ...blocks]) {
-    order++;
+    count++;
     if (!blk || blk.inKeyframes || blk.inStartingStyle) continue;
     const list = blk.resolvedSelector || blk.selector || "";
     const isFocusBlock = FOCUS_PSEUDO_RE.test(list);
-    const isOtherFile = order <= otherFiles.length;
+    const isOtherFile = count <= otherFiles.length;
     if (isFocusBlock) for (const m of String(blk.body || "").matchAll(/(?<![\w-])(--[\w-]+)\s*:/g)) focusProps.add(m[1]);
     const all = lookDecls(blk.body);
     const decls = all.filter((d) => isWanted(d.prop));
     // What the text does not tell can hold a focus style: a mixin, an interpolation, `@apply focus-visible:ring-2`.
-    const isOpen = blk.isOpen || (isFocusBlock ? OPEN_BODY_RE.test(blk.body || "") : all.some((d) => d.isFocus));
+    const isOpen = blk.isOpen || (isFocusBlock ? hasOpenBody(blk.body) : all.some((d) => d.isFocus));
     if (decls.length === 0 && !isOpen) continue;
     const hasOwnColor = all.some((d) => d.prop === "color");
     const conds = Array.isArray(blk.conditions) ? blk.conditions : [];
     for (const selector of selectorBranches(list)) {
       const el = selectorElement(selector);
-      const isOther = isOtherFile || (el.isFocus && (el.isHover || el.isRestOnly));
-      const isOnlyHover = !isOther && el.isHover;
-      if (isOnlyHover && !HOVER_ONLY_RE.test(stripNotPseudo(selector))) continue;
+      const isOther = isOtherFile || (el.isFocus && el.isRestOnly);
       const spec = computeScopedSpecificity(selector, blk);
       const key = JSON.stringify([normalizeCssSelectorCase(selector), conds]);
       const ruleIn = (map) => {
@@ -12472,11 +12513,13 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
         return map.get(key);
       };
       if (isOther) ruleIn(kinds.other);
-      if (!isOnlyHover && (el.isHover || (el.isFocus ? el.isRestOnly : isOtherFile))) continue;
-      if (isOpen && !isOnlyHover) ruleIn(kinds.focus).isOpen = true;
-      const rule = ruleIn(isOnlyHover ? kinds.hover : el.isFocus ? kinds.focus : kinds.rest);
+      if (el.isFocus ? el.isRestOnly : isOtherFile) continue;
+      if (isOpen) ruleIn(kinds.focus).isOpen = true;
+      const rule = ruleIn(el.isFocus ? kinds.focus : kinds.rest);
       for (const d of decls) {
         const isUntold = el.isFocus && d.value !== null && hasOwnColor && /currentcolor/.test(d.value);
+        // By the place in the file, also for a declaration behind a nested rule.
+        const order = (blk.docBodyStart ?? blk.bodyStart ?? count) + (blk.fullBody === undefined ? 0 : d.start);
         setWinner(rule.values, d.prop, { value: isUntold ? null : d.value, imp: d.imp, spec, order, blk, isRestOnly: el.isRestOnly, start: d.start, end: d.end, isUtility: d.isUtility });
       }
     }
@@ -12503,29 +12546,37 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
     }
     index[kind] = { rarest, byRarest, byPart };
   }
-  const isWithinConds = (rule, conds) => rule.conds.every((c) => conds.includes(c));
-  const rulesFor = (kind, el, conds) => [null, ...partsOf(el)].flatMap((part) => index[kind].byRarest.get(part) || []).filter((rule) => isWithinConds(rule, conds) && isRuleFor(rule.el, el));
+  const isWithinConds = (rule, conds) => !conds || rule.conds.every((c) => conds.includes(c));
+  const rulesOf = (kind, el) => [null, ...partsOf(el)].flatMap((part) => index[kind].byRarest.get(part) || []).filter((rule) => isRuleFor(rule.el, el));
+  const rulesFor = (kind, el, conds) => rulesOf(kind, el).filter((rule) => isWithinConds(rule, conds));
   const cascade = (rules) => {
     const values = new Map();
     for (const rule of rules) for (const [prop, next] of rule.values) setWinner(values, prop, next);
     return values;
   };
   const restOf = (el, conds) => cascade(rulesFor("rest", el, conds));
+  const pointerOff = (el) => ({ ...el, simple: withoutPointer(el.simple), around: el.around.map((at) => ({ ...at, simple: withoutPointer(at.simple) })), isHover: false });
+  /** The element whose focus is asked about: a rule for the hover alone (`.x:hover, .x:focus`) is about `.x`. */
+  const focusedElement = (selector) => {
+    const el = selectorElement(selector);
+    return el.isHover && !el.isFocus ? pointerOff(el) : el;
+  };
   const hoverOf = (el, conds) => ({
-    now: cascade([...rulesFor("rest", el, conds).filter((rule) => !rule.el.isRestOnly), ...rulesFor("hover", el, conds)]),
-    enabled: cascade(rulesFor("hover", { ...el, isDisabled: false }, conds).filter((rule) => !rule.el.isDisabled)),
+    rest: restOf(pointerOff(el), conds),
+    now: cascade(rulesFor("rest", el, conds).filter((rule) => !rule.el.isRestOnly)),
+    enabled: cascade(rulesFor("rest", { ...el, isDisabled: false }, conds).filter((rule) => rule.el.isHover && !rule.el.isDisabled)),
   });
   const variantRules = new Map();
   const variantsOf = (el, conds) => {
     const key = [...el.simple].join(" ");
     if (!variantRules.has(key)) {
-      const rules = ["rest", "focus"].flatMap((kind) => index[kind].byPart.get(index[kind].rarest(el.simple)) || []);
-      variantRules.set(key, rules.filter((rule) => rule.el.simple.size > el.simple.size && !rule.el.isDisabled && isVariantOf(rule.el, el)));
+      const rules = ["rest", "focus"].flatMap((kind) => index[kind].byPart.get(index[kind].rarest(ownParts(el))) || []);
+      variantRules.set(key, rules.filter((rule) => !hasAllOf(rule.el.simple, el.simple) && !rule.el.isDisabled && isVariantOf(rule.el, el)));
     }
     const seen = new Set();
     const out = [];
     for (const rule of variantRules.get(key)) {
-      const at = { ...el, simple: rule.el.simple };
+      const at = { ...el, simple: new Set([...rule.el.simple, ...el.simple]) }; // `.x.on` is a variant of the hovered `.x` too
       const name = [...at.simple].sort().join(" ");
       if (out.length === MAX_REST_VARIANTS || seen.has(name) || !isWithinConds(rule, conds) || !isRuleFor(rule.el, at)) continue;
       seen.add(name);
@@ -12547,26 +12598,25 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
     if (rules.some((rule) => rule.isOpen)) return true;
     const rest = restOf(el, conds);
     const focus = cascade(rules);
-    return [...focus].some(([prop, now]) => isDrawn(prop, focus) && isChange(prop, now, rest.get(prop)));
+    const all = cascade([{ values: rest }, { values: focus }]); // `border-color` shows nothing on a border that has no width at rest
+    return [...focus].some(([prop, now]) => isDrawn(prop, /^(?:tw:)?border/.test(prop) ? all : focus) && isChange(prop, now, rest.get(prop)));
   };
-  /** Does what the cascade leaves of the focus rules show the focus with a border, shadow or background, by the measure for one rule? */
+  /** Does what the cascade leaves of the focus rules show the focus with a border, shadow or background? False when a value is not told. */
   const isShownOn = (el, conds) => {
     const rules = rulesFor("focus", el, conds);
     const rest = restOf(el, conds);
     const focus = cascade(rules);
-    if (rules.some((rule) => rule.isOpen || rule.el.isWithin) || [...rest, ...focus].some(([, d]) => d.value === null || d.isUtility)) return false;
-    // `border-color` shows nothing on a border that has no width at rest.
+    const told = [...rest, ...focus].map(([, d]) => d);
+    if (rules.some((rule) => rule.isOpen || rule.el.isWithin) || told.some((d) => d.value === null || Boolean(d.isUtility) !== Boolean(told[0].isUtility))) return false;
     const all = cascade([{ values: rest }, { values: focus }]);
-    const left = [...focus].filter(([prop, now]) => !prop.startsWith("outline") && isChange(prop, now, rest.get(prop)) && (!prop.startsWith("border") || isDrawn(prop, all))).sort(([, a], [, b]) => a.order - b.order || a.start - b.start);
-    const background = left.find(([prop]) => prop === "background")?.[1];
-    return (background && backgroundDeclDrawsColor({ prop: "background", val: background.value })) || hasVisibleFocusIndicator([...new Set(left.map(([, d]) => d.blk.body.slice(d.start, d.end)))].join("; "), ".x:focus");
+    return [...focus].some(([prop, now]) => !prop.startsWith("outline") && isChange(prop, now, rest.get(prop)) && isDrawn(prop, all) && (prop !== "background" || backgroundDeclDrawsColor({ prop, val: now.value })));
   };
   const isShown = (selector, conds) => {
-    const el = selectorElement(selector);
+    const el = focusedElement(selector);
     if (el.pseudo || el.isRestOnly || (el.isFocus && el.isWithin) || [...el.simple].some(isSelectorList) || !isShownOn(el, conds)) return false;
     const near = (kind) => [...new Set([null, ...el.simple].flatMap((part) => index[kind].byPart.get(part) || []))];
     if (near("other").length > 0) return false;
-    const rules = [...near("rest"), ...near("focus")].filter((rule) => !rule.el.pseudo && !rule.el.isDisabled);
+    const rules = [...near("rest"), ...near("focus")].filter((rule) => !rule.el.pseudo && !rule.el.isDisabled && (rule.el.isFocus || !rule.el.isHover || el.isHover) && (hasAllOf(rule.el.simple, el.simple) || hasAllOf(el.simple, rule.el.simple)));
     if (rules.length > MAX_REST_VARIANTS) return false;
     const seen = new Set();
     return rules.every((rule) => {
@@ -12581,38 +12631,52 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
       return isShownOn(at, all);
     });
   };
+  /** The conditions of each `@media` block in which another focus rule could take the look away. One that removes the outline is asked about itself. */
+  const blocksWithin = (el, conds) => {
+    const within = new Map();
+    for (const rule of rulesOf("focus", el)) {
+      if (rule.conds.length <= conds.length || !isWithinConds({ conds }, rule.conds) || rule.conds.some((c) => /^@media (?:only )?print\b/.test(c))) continue;
+      const key = JSON.stringify(rule.conds);
+      within.set(key, { conds: rule.conds, isAsked: within.get(key)?.isAsked || [...rule.values.keys()].some((prop) => /outline/.test(prop)) });
+    }
+    return [...within.values()].filter(({ isAsked }) => !isAsked).map((block) => block.conds);
+  };
   const memo = new Map();
   const isUnchanged = (selector, conds) => {
     const key = JSON.stringify([selector, conds]);
     if (!memo.has(key)) {
-      const el = selectorElement(selector);
-      memo.set(key, !el.isRestOnly && rulesFor("focus", el, conds).length > 0 && [el, ...variantsOf(el, conds)].some((at) => !isChangedOn(at, conds)));
+      const el = focusedElement(selector);
+      memo.set(key, !el.isRestOnly && rulesFor("focus", el, conds).length > 0 && ([el, ...variantsOf(el, conds)].some((one) => !isChangedOn(one, conds)) || [el, ...variantsOf(el, null)].some((one) => blocksWithin(one, conds).some((at) => !isChangedOn(one, at)))));
     }
     return memo.get(key);
   };
+  /** isUnchanged(), and no rule that cannot be compared (another file, `:focus:not(:hover)`) could still show the focus. */
+  const isLost = (selector, conds) => {
+    const el = focusedElement(selector);
+    return ![...withoutPointer(el.simple)].some((part) => POINTER_OR_FOCUS_NAME_RE.test(part)) && isUnchanged(selector, conds) && rulesFor("other", el, conds).length === 0;
+  };
   const changesOf = (blk, selector) => {
-    const rest = restOf(selectorElement(selector), blk.conditions || []);
+    const rest = restOf(focusedElement(selector), blk.conditions || []);
     return blankDecls(blk.body || "", lookDecls(blk.body).filter((d) => isWanted(d.prop) && d.value !== null && rest.get(d.prop)?.value === d.value));
   };
   /** Does a focus rule change the background of the element of `selector`? */
   const hasFocusBackground = (selector, conds) => {
-    const el = selectorElement(selector);
+    const el = focusedElement(selector);
     if (el.pseudo) return false;
     const now = cascade(rulesFor("focus", el, conds).filter((rule) => !rule.el.isWithin)).get("background");
     const before = restOf(el, conds).get("background");
-    return Boolean(now?.value) && backgroundDeclDrawsColor({ prop: "background", val: now.value }) && !(before && (before.value === now.value || before.imp > now.imp));
+    return Boolean(now) && (now.value === null || backgroundDeclDrawsColor({ prop: "background", val: now.value })) && !(before && ((now.value !== null && before.value === now.value) || before.imp > now.imp));
   };
-  return { restOf, hoverOf, isUnchanged, changesOf, hasFocusBackground, isShown };
+  return { restOf, hoverOf, isUnchanged, isLost, changesOf, hasFocusBackground, isShown };
 }
 
 /**
- * The rule blocks with each focus selector on its own, and without what does not show the focus: a list and the same rules written
- * one by one give the same blocks. `partOf(blk, selector)` gives the block of one selector, `bodyOf` its declarations.
+ * The rule blocks with each focus selector on its own: a list and the same rules written one by one give the same blocks. `partOf(blk, selector)` gives the block of one selector, `bodyOf` its declarations.
  */
 function splitFocusBlocks(blocks, layerOrder, otherFiles) {
   const parts = new Map();
   const isRule = (blk) => blk && !blk.inKeyframes && !blk.inStartingStyle;
-  if (![...blocks, ...otherFiles].some((blk) => isRule(blk) && FOCUS_PSEUDO_RE.test(blk.resolvedSelector || blk.selector || ""))) return { blocks, partOf: (blk) => blk, bodyOf: (blk, selector, body = blk?.body) => body, isUnchanged: () => false, hasFocusBackground: () => false, isShown: () => false };
+  if (![...blocks, ...otherFiles].some((blk) => isRule(blk) && FOCUS_PSEUDO_RE.test(blk.resolvedSelector || blk.selector || ""))) return { blocks, partOf: (blk) => blk, bodyOf: (blk, selector, body = blk?.body) => body, isUnchanged: () => false, hasFocusBackground: () => false, isShown: () => false, isLost: () => false };
   const keyOf = (selector) => stripHoverGuard(String(selector || "")).trim();
   const condsOf = (blk) => (Array.isArray(blk?.conditions) ? blk.conditions : []);
   let looks = null;
@@ -12632,7 +12696,8 @@ function splitFocusBlocks(blocks, layerOrder, otherFiles) {
     if (!isRule(blk) || !lookDecls(blk.body).some((d) => LOOK_PROP_RE.test(d.prop))) return [blk];
     const selectors = splitTopLevelCommas(blk.resolvedSelector || blk.selector || "").map(keyOf).filter(Boolean);
     if (selectors.length > MAX_SPLIT_LIST) return [blk];
-    const bodies = selectors.map((selector) => bodyOf(blk, selector));
+    // A rule that shows the focus of another element (`.w:focus-within`, `.x:focus + .y`) or on a pseudo-element is asked about here, by itself.
+    const bodies = selectors.map((selector) => (selectorBranches(selector).map(selectorElement).some((el) => el.isWithin || el.pseudo) ? bodyOf(blk, selector) : blk.body));
     if (selectors.length < 2 && bodies[0] === blk.body) return [blk];
     // The parts follow each other, as the rules would.
     const at = (order, i) => (typeof order === "number" ? order + i / 1000 : order);
@@ -12646,7 +12711,8 @@ function splitFocusBlocks(blocks, layerOrder, otherFiles) {
   };
   // Not for a block as an edit or an expression would make it: the looks are those of the file.
   const isShown = (selector, blk) => Boolean(blk && !blk._origBlk) && selectorBranches(keyOf(selector)).every((one) => getLooks().isShown(one, condsOf(blk)));
-  return { blocks: split, partOf, bodyOf, isUnchanged, isShown, hasFocusBackground: (selector, blk) => getLooks().hasFocusBackground(selector, condsOf(blk)) };
+  const isLost = (selector, blk) => Boolean(blk && !blk._origBlk) && selectorBranches(keyOf(selector)).some((one) => getLooks().isLost(one, condsOf(blk)));
+  return { blocks: split, partOf, bodyOf, isUnchanged, isShown, isLost, hasFocusBackground: (selector, blk) => getLooks().hasFocusBackground(selector, condsOf(blk)) };
 }
 
 // createFocusSafetyChecker helpers: selector normalization and branch memos, block order and outline suppression,
@@ -13990,8 +14056,6 @@ function createFocusSiblingRules(focusScan) {
         `${bv}[data-focused="true"]`,
         `${bv}[data-focused='true']`,
         `${bv}[data-focused=true]`,
-        `${bv}[aria-selected="true"]`,
-        `${bv}[aria-selected='true']`,
       ])
     );
     const { suppressedProps, importantSuppressedProps } = getBlkOutlineSuppression(blk);
@@ -14418,7 +14482,8 @@ function createFocusAncestorRules(focusScan) {
   return { hasBranchParentFocusWithin, isBranchTargetOnlySafe };
 }
 
-export function createFocusSafetyChecker(allCssBlocks, externalBlocks = []) {
+/** `elementsOf` (see createMarkupElements) tells which elements a class stands for, when the file shows its markup. */
+export function createFocusSafetyChecker(allCssBlocks, externalBlocks = [], elementsOf = () => null) {
   const compareCascadeLayerOrder = createCascadeLayerComparator([...(Array.isArray(externalBlocks) ? externalBlocks : []), ...allCssBlocks]);
   const states = splitFocusBlocks(allCssBlocks, compareCascadeLayerOrder, Array.isArray(externalBlocks) ? externalBlocks : []);
   const cssBlocks = states.blocks;
@@ -14438,6 +14503,23 @@ export function createFocusSafetyChecker(allCssBlocks, externalBlocks = []) {
   const { isBranchGuardedNotFocusVisible, hasBranchSiblingFocusVisible, hasBranchItemHighlightRule } = focusScan;
   Object.assign(focusScan, createFocusAncestorRules(focusScan));
   const { hasBranchParentFocusWithin, isBranchTargetOnlySafe } = focusScan;
+  /**
+   * `button:focus-visible { … }` covers a reset on `.btn` when it wins and every element with the class is a button. The reset is
+   * asked about again with the tags of each element in `:where()`, which leaves its specificity as it is.
+   */
+  const isCoveredInMarkup = (p, blk) => {
+    const elements = blk && !blk._origBlk ? elementsOf(p) : null;
+    if (!elements || elements.length === 0 || elements.length > MAX_REST_VARIANTS) return false;
+    const subject = extractSubjectSelector(p);
+    const before = p.slice(0, p.length - subject.length);
+    const where = (tag) => `:where(${tag})`;
+    const pseudos = subject.match(/:(?:hover|active|focus(?:-visible)?)(?![\w-])/gi) || [];
+    return elements.every(({ around, tag, name }) => {
+      const own = /^[a-z]/i.test(subject) ? subject : `${where(tag)}${subject}`;
+      const isCovered = hasBranchSiblingFocusVisible(`${before}${own}`, blk) || (!before && around.length > 0 && hasBranchSiblingFocusVisible(`${around.map(where).join(" ")} ${own}`, blk));
+      return isCovered && !states.isLost([...around, `${name}${pseudos.join("")}`].join(" "), blk);
+    });
+  };
   const checker = (selStr, listBlk = null, opts = {}) => {
     const parts = splitTopLevelCommas(stripHoverGuard(selStr));
     if (parts.length === 0) return false;
@@ -14456,7 +14538,7 @@ export function createFocusSafetyChecker(allCssBlocks, externalBlocks = []) {
       if (!hasDirectFvOnSubj && isBranchTargetOnlySafe(p, blk, false)) return true;
       if (hasBranchParentFocusWithin(p, blk)) return true;
       if (hasBranchItemHighlightRule(p, blk)) return true;
-      return hasBranchSiblingFocusVisible(p, blk) || (states.hasFocusBackground(p, blk) && !states.isUnchanged(blk, p)) || states.isShown(p, blk);
+      return (!states.isUnchanged(blk, p) && (states.hasFocusBackground(p, blk) || states.isShown(p, blk))) || (!states.isLost(p, blk) && hasBranchSiblingFocusVisible(p, blk)) || isCoveredInMarkup(p, blk);
     });
   };
   checker.getBorderSuppression = (selStr, blk = null, srcBlk = null, opts = {}) => {
@@ -14826,9 +14908,11 @@ export function createHoverDisabledCoverage(allDocBlocks, pointerOffSubjects = n
   const getLooks = () => (looks ||= createStateLooks(blocks, createCascadeLayerComparator(blocks), { isWanted: () => true }));
   let openRest = null; // rules at rest with a mixin or an `@extend`: the file does not tell what they set
   const isOpenAtRest = (el) => {
-    openRest ||= blocks.filter((b) => OPEN_BODY_RE.test(b.body || "")).flatMap((b) => selectorBranches(b.resolvedSelector || b.selector || "").map(selectorElement)).filter((rule) => !rule.isHover && !rule.isFocus);
+    openRest ||= blocks.filter((b) => hasOpenBody(b.body)).flatMap((b) => selectorBranches(b.resolvedSelector || b.selector || "").map(selectorElement)).filter((rule) => !rule.isHover && !rule.isFocus);
     return openRest.some((rule) => isRuleFor(rule, el));
   };
+  const isSame = (a, b) => a === b || [a, b].every((value) => value !== null && (NO_LOOK_RE.test(value) || hasZeroAlphaColor(value)));
+  const condsOf = (blk) => (Array.isArray(blk.conditions) ? blk.conditions : []);
   const isReaction = (blk, selector) =>
     selectorBranches(selector).some((branch) => {
       const el = selectorElement(branch);
@@ -14836,13 +14920,10 @@ export function createHoverDisabledCoverage(allDocBlocks, pointerOffSubjects = n
       const plain = stripNotPseudo(unwrapGlobalSel(branch));
       if (!splitSelectorChain(plain).segs.some((seg) => HOVER_ONLY_RE.test(seg) && DISABLED_CSS_SELECTOR_RE.test(seg) && CONTROL_CSS_SELECTOR_RE.test(seg))) return false;
       if (pointerOffSubjects?.has("") || pointerOffSubjects?.has(normalizeCssSubjectKey(plain.replace(/(?<!\\):hover(?![\w-])/gi, "").replace(DISABLED_CSS_SELECTOR_GLOBAL_RE, "")))) return false;
-      const conds = Array.isArray(blk.conditions) ? blk.conditions : [];
-      const rest = getLooks().restOf(el, conds);
+      const { rest, now, enabled } = getLooks().hoverOf(el, condsOf(blk));
       if (rest.get("pointer-events")?.value === "none") return false;
-      const { now, enabled } = getLooks().hoverOf(el, conds);
       const own = new Map(lookDecls(blk.body).map((d) => [d.prop, d]));
       const shown = [...own.values()].filter((d) => d.value !== null && !NO_HOVER_LOOK_RE.test(d.prop) && now.get(d.prop)?.value === d.value);
-      const isSame = (a, b) => a === b || (NO_LOOK_RE.test(a) && NO_LOOK_RE.test(b));
       const isTold = (d) => typeof rest.get(d.prop)?.value === "string" && !CSS_WIDE_RE.test(rest.get(d.prop).value) && !CSS_WIDE_RE.test(d.value);
       // A part of a border that is drawn neither at rest nor on hover shows nothing.
       const isSeen = (d) => !d.prop.startsWith("border-") || !rest.has(d.prop) || isDrawn(d.prop, now) || isDrawn(d.prop, rest);
@@ -14866,17 +14947,16 @@ export function createHoverDisabledCoverage(allDocBlocks, pointerOffSubjects = n
       if (hoverProps.size === 0) return false;
       const inList = splitTopLevelCommas(unwrapGlobalSel(hoverBlk.resolvedSelector || hoverBlk.selector || "")).map((raw) => normalizeCssSelectorCase(raw.trim()));
       const isLater = (d) => (d.blk === hoverBlk ? inList.indexOf(d.branch) > inList.indexOf(br) : d.blk.bodyStart > hoverBlk.bodyStart);
-      const same = disabled.filter((d) => d.base === base && (d.hover || isLater(d)));
+      const same = disabled.filter((d) => d.base === base && (d.hover || isLater(d)) && condsOf(d.blk).every((c) => condsOf(hoverBlk).includes(c)));
       let atRest = null;
       let now = null;
       const isAtRest = (decls) => {
         if (!atRest) {
           const el = selectorElement(br);
-          const at = [{ ...el, simple: new Set([...el.simple, ":disabled"]), isDisabled: true }, Array.isArray(hoverBlk.conditions) ? hoverBlk.conditions : []];
-          atRest = getLooks().restOf(...at);
-          now = getLooks().hoverOf(...at).now;
+          const at = [{ ...el, simple: new Set([...el.simple, ":disabled"]), isDisabled: true }, condsOf(hoverBlk)];
+          ({ rest: atRest, now } = getLooks().hoverOf(...at));
         }
-        return decls.length > 0 && decls.every((d) => d.value !== null && atRest.get(d.prop)?.value === d.value);
+        return decls.length > 0 && decls.every((d) => d.value !== null && atRest.has(d.prop) && isSame(atRest.get(d.prop).value, d.value));
       };
       const declsOf = (blk, name) => [...new Map(lookDecls(blk.body).filter((d) => d.name === name).map((d) => [d.prop, d])).values()];
       // `button:hover, button:disabled:hover { … }` resets nothing: the disabled element gets the look of the hover.
@@ -14886,9 +14966,10 @@ export function createHoverDisabledCoverage(allDocBlocks, pointerOffSubjects = n
           return reset.length === hover.length && reset.every((r, i) => r.value !== null && r.prop === hover[i].prop && r.value === hover[i].value);
         });
       const isOnFocus = /(?<!\\):focus-visible(?![\w-])/i.test(stripNotPseudo(br));
-      const isInHoverLook = HOVER_ONLY_RE.test(stripNotPseudo(br)) && !FOCUS_PSEUDO_RE.test(stripNotPseudo(br)); // hoverOf() reads no `:active:hover`
+      // hoverOf() reads no focus, and only one element at a time: not `button:is(:hover, .on) > .x`.
+      const isInHoverLook = !FOCUS_PSEUDO_RE.test(stripNotPseudo(br)) && selectorBranches(br).length === 1;
       return [...hoverProps].every((name) => {
-        if (isOnFocus && /^outline(?:-|$)/.test(name)) return true; // `.btn:hover:focus-visible { outline: … }` draws a focus ring
+        if (NO_HOVER_LOOK_RE.test(name) || (isOnFocus && /^outline(?:-|$)/.test(name))) return true; // `.btn:hover:focus-visible { outline: … }` draws a focus ring
         const hover = declsOf(hoverBlk, name);
         if (isAtRest(hover) || (isInHoverLook && isAtRest(hover.map((d) => ({ prop: d.prop, value: now.get(d.prop)?.value ?? null }))))) return true;
         return same.some((d) => propsOf(d.blk).has(name) && (!d.hover || !isHoverLook(d.blk) || isAtRest(declsOf(d.blk, name))));
@@ -21523,6 +21604,18 @@ const DOC_INCLUDE_COMMENT_RE =
 const DOC_INCLUDE_ATTR_RE = /^(?:(?:data-)?(?:th|layout|hx|ng|v|x|up|w3)[-:]|data-(?:include|src|load|turbo|remote|html|content)\b|include)/;
 // An inline script that can add elements whose ids it does not spell out.
 const DOC_WRITER_SCRIPT_RE = /\b(?:import|fetch|XMLHttpRequest|createElement|cloneNode|innerHTML|outerHTML|insertAdjacentHTML|document\.write|appendChild)\b/;
+/** Is every element of the page in this `.html` file? See readDocumentNameRefs(). */
+function isWholeDocument({ nodes, src, rawSrc, inlineScriptText }) {
+  if (!nodes.some((n) => n.isNative && n.tag === "html" && !n.inRawScript) || /\{%|\{\{|<%|<\?(?:php|=)|%sveltekit\./.test(src)) return false;
+  const isOpen = (n) => n.isRawScriptTag ? n.byBase.has("src") : (n.isCustomComponent && !n.inSvg) || n.tag === "slot" || n.hasSpread || n.attrs.some((a) => DOC_INCLUDE_ATTR_RE.test(a.lowerName));
+  if (nodes.some((n) => !n.inRawScript && isOpen(n)) || DOC_WRITER_SCRIPT_RE.test(inlineScriptText()) || DOC_INCLUDE_COMMENT_RE.test(rawSrc)) return false;
+  let at = 0;
+  for (const n of [...nodes.filter((x) => x.isRawScriptTag), { start: src.length, closeEnd: src.length }]) {
+    if (DOC_TEMPLATE_RE.test(src.slice(at, n.start))) return false;
+    at = n.closeEnd;
+  }
+  return true;
+}
 /**
  * Name references of a complete HTML document (a `.html` file with an `<html>` root and no sign of a part that comes from
  * elsewhere: a template tag, an include, a component, a slot, an external script or one that writes elements): every id is
@@ -21533,14 +21626,7 @@ const DOC_WRITER_SCRIPT_RE = /\b(?:import|fetch|XMLHttpRequest|createElement|clo
  * Null for every other file: a fragment or component does not show what the page around it holds.
  */
 function readDocumentNameRefs({ nodes, isHtmlDocFile, src, rawSrc, hasText, inlineScriptText }) {
-  if (!isHtmlDocFile || !nodes.some((n) => n.isNative && n.tag === "html" && !n.inRawScript) || /\{%|\{\{|<%|<\?(?:php|=)|%sveltekit\./.test(src)) return null;
-  const isOpen = (n) => n.isRawScriptTag ? n.byBase.has("src") : (n.isCustomComponent && !n.inSvg) || n.tag === "slot" || n.hasSpread || n.attrs.some((a) => DOC_INCLUDE_ATTR_RE.test(a.lowerName));
-  if (nodes.some((n) => !n.inRawScript && isOpen(n)) || DOC_WRITER_SCRIPT_RE.test(inlineScriptText()) || DOC_INCLUDE_COMMENT_RE.test(rawSrc)) return null;
-  let at = 0;
-  for (const n of [...nodes.filter((x) => x.isRawScriptTag), { start: src.length, closeEnd: src.length }]) {
-    if (DOC_TEMPLATE_RE.test(src.slice(at, n.start))) return null;
-    at = n.closeEnd;
-  }
+  if (!isHtmlDocFile || !isWholeDocument({ nodes, src, rawSrc, inlineScriptText })) return null;
   let scriptWords = null;
   const inScript = (name) => {
     scriptWords ||= new Set(inlineScriptText().match(/[\w-]+/g));
@@ -23212,7 +23298,6 @@ function createCssDeclsFloorChecker({ cleanComments, filePath, findings }) {
         const shownBody = shownBodyFor(selector);
         const hasReplacement =
           hasVisibleFocusIndicator(shownBody, selector, borderSupp) ||
-          hasFocusBackgroundIndicator(shownBody, selector, checkOpts?.siblingBlocks, isSelectorSafeForOutlineNone.partOf?.(blk, selector) ?? blk) ||
           (typeof checkOpts?.pseudoFocusIndicator === "function" && checkOpts.pseudoFocusIndicator(selector, blk)) ||
           isHcmTransparentOutline(outRemovals, selector, blk) ||
           (typeof checkOpts?.relatedFocusIndicator === "function" && checkOpts.relatedFocusIndicator(selector, blk));
@@ -23941,6 +24026,8 @@ const DESCENDANT_OUTLINE_REMOVAL_RE = /(?:&[^\s"'\`\]]*\]|\*):[^\s"'\`]*outline-
 // An outline class under the element's own `focus:` says that it takes focus; a scroll container does so by itself.
 const SELF_FOCUS_CLASS_RE = /(?<![\w-])focus(?:-visible)?:[^\s"'`]*outline|(?<![\w-])overflow-(?:[xy]-)?(?:auto|scroll)(?![\w-])/;
 const FOCUS_PROXY_CLASS_RE = /(?<!group-|peer-)focus-within:|(?<![\w-])has-(?:focus|\[[^\]]*:focus)/;
+/** A text or a box that nothing in its tag makes focusable. */
+const isInertElement = (nd) => nd.isNative && A11Y_NON_INTERACTIVE_TAGS.has(nd.tag) && nd.tag !== "label" && !nd.hasSpread && !nd.attrs.some(canMakeFocusable);
 function dropUnfocusableOutlineFindings(ctx, fromIdx) {
   const { findings } = ctx;
   const tags = ctx.markupCtx?.openTags;
@@ -23954,7 +24041,7 @@ function dropUnfocusableOutlineFindings(ctx, fromIdx) {
   const isTemplate = isHtmlPath(ctx.filePath);
   const inert = new Set();
   for (const nd of nodes) {
-    if (nd.isNative && A11Y_NON_INTERACTIVE_TAGS.has(nd.tag) && nd.tag !== "label" && !nd.hasSpread && !vueRoots.has(nd) && !nd.attrs.some(canMakeFocusable)) inert.add(nd.start);
+    if (isInertElement(nd) && !vueRoots.has(nd)) inert.add(nd.start);
   }
   for (let i = findings.length - 1; i >= fromIdx; i--) {
     const f = findings[i];
@@ -23970,14 +24057,70 @@ function dropUnfocusableOutlineFindings(ctx, fromIdx) {
   }
 }
 
+/**
+ * The elements that a selector with a class or an id stands for, when this file shows all of them: a complete page, or the markup of
+ * a component whose style blocks are its own (Vue `scoped`, Svelte, Astro). Returns `(selector) => [{ around, tag, name }]`, `around`
+ * being the tags around the element and `name` it with its classes; null when the file does not tell. An element with a class from an
+ * expression can be any of them.
+ */
+function createMarkupElements({ allowJsxForFile, cleanComments, filePath, fullMarkupCtx, isStyle, markupCtx, nonStyleClean, parsedSlices, raw }) {
+  const [isVue, isOwnByDefault] = [/\.vue$/i.test(filePath), /\.(?:svelte|astro)$/i.test(filePath)];
+  const isOwn = isVue ? parsedSlices.every(({ slice }) => slice.isScoped) : isOwnByDefault && !/<style\b[^>]*\bglobal\b/i.test(cleanComments);
+  const isPage = /\.html?$/i.test(filePath);
+  if (isStyle || !(isPage || isOwn)) return () => null;
+  let all;
+  const read = () => {
+    const { nodes } = buildA11yNodeTree({ nonStyleClean, markupCtx: markupCtx || fullMarkupCtx, allowJsxForFile, filePath, follow: false });
+    const own = nodes.filter((nd) => !nd.inRawScript && !nd.isRawScriptTag && nd.tag !== "");
+    const scripts = nodes.filter((nd) => nd.isRawScriptTag).map((nd) => nonStyleClean.slice(nd.end, nd.closeStart));
+    if (/\.astro$/i.test(filePath)) scripts.push(/^\s*---[^]*?\n---/.exec(nonStyleClean)?.[0] || "");
+    for (const nd of own) for (const a of nd.attrs) if (/^(?:on|@|v-on)/.test(a.lowerName)) scripts.push(nonStyleClean.slice(a.attrStart, a.attrEnd));
+    const script = scripts.join("\n");
+    if (own.some((nd) => nd.byBase.has("shadowrootmode"))) return null; // the rules of the page do not reach into it
+    if (isPage && !isWholeDocument({ nodes, src: nonStyleClean, rawSrc: raw, inlineScriptText: () => script })) return null;
+    // A component can put these classes on an element of its own; what a caller writes on a Vue component lands on its root.
+    const classesOf = (nd) => nd.attrs.filter((a) => /class/.test(a.lowerName));
+    if (!isPage && own.some((nd) => !nd.isNative && (isVue ? nd.tag !== "slot" : nd.hasSpread || classesOf(nd).length > 0))) return null;
+    const roots = new Set(isVue ? vueRootElements(nodes) : []);
+    const words = (value) => String(value || "").split(/\s+/).filter(Boolean);
+    const elements = own.filter((nd) => nd.isNative || isPage).map((nd) => {
+      const at = classesOf(nd);
+      const [names, ids] = [at.flatMap((a) => words(getStaticStringAttr(a))), words(getStaticStringAttr(nd.byBase.get("id")))];
+      const isOpen = nd.hasSpread || at.some((a) => a.lowerName !== "class" || a.isDynamic) || Boolean(nd.byBase.get("id")?.isDynamic) || roots.has(nd);
+      const around = [];
+      for (let up = nd.parent; up && (up.isNative || isPage); up = up.parent) if (up.tag !== "p") around.unshift(up.tag); // a browser closes a `<p>` early
+      return { tag: nd.tag, names: new Set([...names.map((n) => `.${n}`), ...ids.map((n) => `#${n}`)]), isOpen: isOpen && !isInertElement(nd), around };
+    });
+    return { elements, scriptWords: new Set(script.match(/[\w-]+/g)) };
+  };
+  return (selector) => {
+    const subject = stripNotPseudo(extractSubjectSelector(selector));
+    if (/[\\&]|::|:(?!hover|active|focus|disabled|enabled|checked|first|last|nth|only|not)[a-z-]/i.test(selector)) return null;
+    const plain = subject.replace(/\[[^\]]*\]|:[\w-]+(?:\([^()]*\))?/g, "");
+    const names = plain.match(/[.#][\w-]+/g);
+    if (!names) return null;
+    if (all === undefined) all = read();
+    if (!all || names.some((name) => all.scriptWords.has(name.slice(1)))) return null;
+    const tag = /^[a-z][\w-]*/i.exec(plain)?.[0].toLowerCase();
+    const isIt = (el) => (!tag || el.tag === tag) && (el.isOpen || names.every((name) => el.names.has(name)));
+    const found = new Map();
+    for (const el of all.elements.filter(isIt)) {
+      const name = `${el.tag}${[...new Set([...names, ...el.names])].filter((n) => /^.[\w-]+$/.test(n)).join("")}`;
+      found.set([...el.around, name].join(" "), { around: el.around, tag: el.tag, name });
+    }
+    return [...found.values()];
+  };
+}
+
 // Floor phase: declaration checks for every rule block of the stylesheet slices (the whole CSS/SCSS file, or the
 // <style> blocks of a markup file), with the focus-safety index that matches the slice scope.
 function scanCssSlicesFloor(ctx) {
   const { allScopedDocBlocks, allUnscopedDocBlocks, checkCssDeclsFloor, externalBlocks, parsedSlices } = ctx;
-  const unscopedChecker = createFocusSafetyChecker(allUnscopedDocBlocks, externalBlocks);
+  const elementsOf = createMarkupElements(ctx);
+  const unscopedChecker = createFocusSafetyChecker(allUnscopedDocBlocks, externalBlocks, elementsOf);
   const scopedChecker =
     allScopedDocBlocks.length > 0
-      ? createFocusSafetyChecker([...allScopedDocBlocks, ...allUnscopedDocBlocks], externalBlocks)
+      ? createFocusSafetyChecker([...allScopedDocBlocks, ...allUnscopedDocBlocks], externalBlocks, elementsOf)
       : unscopedChecker;
   for (const { slice, cssBlocks } of parsedSlices) {
     const isSelectorSafeForOutlineNone = slice.isBlockIsolatedScope
@@ -23992,7 +24135,7 @@ function scanCssSlicesFloor(ctx) {
     const relatedFocusIndicator = (sel, blk) => (relatedIndex ||= createRelatedFocusIndicatorIndex(siblingBlocks, { filePath: ctx.filePath }))(sel, blk);
     for (const blk of cssBlocks) {
       const effSelector = blk.resolvedSelector || blk.selector;
-      checkCssDeclsFloor(blk.body, slice.baseOffset + blk.bodyStart, effSelector, blk, isSelectorSafeForOutlineNone, { pseudoFocusIndicator, relatedFocusIndicator, siblingBlocks });
+      checkCssDeclsFloor(blk.body, slice.baseOffset + blk.bodyStart, effSelector, blk, isSelectorSafeForOutlineNone, { pseudoFocusIndicator, relatedFocusIndicator });
     }
   }
 }
@@ -26277,7 +26420,6 @@ function createCssInJsObjectScanners(styleScan) {
       safetyBlocks,
       Array.isArray(options.externalCssBlocks) ? options.externalCssBlocks : []
     );
-    const siblingBlocks = safeFromTree.partsOf(group.objBlocks);
     for (let ni = 0; ni < group.nodes.length; ni++) {
       const node = group.nodes[ni];
       const blkObj = group.objBlocks[ni];
@@ -26307,7 +26449,6 @@ function createCssInJsObjectScanners(styleScan) {
                 const shownBody = safeFromTree.bodyOf(blkObj, selector, entSelfBody);
                 return !(
                   hasVisibleFocusIndicator(shownBody, selector, borderSupp) ||
-                  hasFocusBackgroundIndicator(shownBody, selector, siblingBlocks, safeFromTree.partOf(blkObj, selector)) ||
                   safeFromTree(selector, blkObj) ||
                   hasFocusConditionedSiblingIndicator(node.decls, ent, borderSupp)
                 );
@@ -26386,10 +26527,9 @@ function createCssInJsObjectScanners(styleScan) {
     if (scanOpts.emitFindings === false) return cBlocks;
     const safetyAll = extraSafety.length > 0 ? [...cBlocks, ...extraSafety.filter((b) => !cBlocks.includes(b))] : cBlocks;
     const safeFocus = createFocusSafetyChecker(safetyAll, extBlocks);
-    const siblingBlocks = safeFocus.partsOf(cBlocks);
     for (const blk of cBlocks) {
       const effSel = blk.resolvedSelector || blk.selector;
-      checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus, { siblingBlocks });
+      checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus);
     }
     return cBlocks;
   };
@@ -26677,10 +26817,9 @@ function createCssTemplateScanner(styleScan) {
     if (scanOpts.emitFindings === false) return ownAndInterpBlocks;
     const safetyAll = extraSafety.length > 0 ? [...ownAndInterpBlocks, ...extraSafety.filter((b) => !ownAndInterpBlocks.includes(b))] : ownAndInterpBlocks;
     const safeFocus = createFocusSafetyChecker(safetyAll, extBlocks);
-    const siblingBlocks = safeFocus.partsOf(cBlocks);
     for (const blk of cBlocks) {
       const effSel = blk.resolvedSelector || blk.selector;
-      checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus, { siblingBlocks });
+      checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus);
     }
     for (const meta of tplExprMeta) {
       const rawExpr = styleScan.nonStyleClean.slice(meta.es + 2, meta.ee - 1);
@@ -26777,7 +26916,7 @@ function createCssTemplateScanner(styleScan) {
                 const evalBlk = { ...containingBlk, body: evalBody, _origBlk: containingBlk };
                 const isNaked = (selector) => {
                   const shownBody = safeFocus.bodyOf(containingBlk, selector, evalBody);
-                  return !hasVisibleFocusIndicator(shownBody, selector, safeFocus.getBorderSuppression(selector, evalBlk)) && !hasFocusBackgroundIndicator(shownBody, selector, siblingBlocks, safeFocus.partOf(containingBlk, selector)) && !safeFocus(selector, evalBlk);
+                  return !hasVisibleFocusIndicator(shownBody, selector, safeFocus.getBorderSuppression(selector, evalBlk)) && !safeFocus(selector, evalBlk);
                 };
                 const bad = badBranches(effSel, isNaked);
                 if (bad) {

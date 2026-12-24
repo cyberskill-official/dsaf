@@ -16386,9 +16386,9 @@ export function runSelfTest({
       const ring = "box-shadow: 0 0 0 2px var(--ring); outline: 0";
       const reset = "box-shadow: none; border-color: var(--line); outline: 0";
       for (const [css, expected] of [
-        // In `.wrap`, the three rules for the field leave a focus without a ring.
-        [`.wrap .field:focus, .field { ${reset} } .field:focus { ${ring} }`, [2, 1]],
-        [`.field, .wrap .field:focus, .select { ${reset} } .field:focus, .select:focus { ${ring} }`, [2, 1]],
+        // In `.wrap`, the three rules for the field leave a focus without a ring: a finding for the rule that takes it away.
+        [`.wrap .field:focus, .field { ${reset} } .field:focus { ${ring} }`, [1]],
+        [`.field, .wrap .field:focus, .select { ${reset} } .field:focus, .select:focus { ${ring} }`, [1]],
         [".item.on, .item:focus { border-color: var(--line); outline: 0 }", [2]],
         [`.other, .wrap .field:focus { ${reset} } .other:focus { ${ring} }`, []],
         [`.wrap .field:focus { box-shadow: none } .wrap:focus-within, .field:focus { background: var(--bg); ${ring} }`, []],
@@ -16614,6 +16614,231 @@ export function runSelfTest({
         assert.equal(totalOf(stateDefects(sheetOf(rules)), "no-outline-none") > 0, isLost, `R14-checker-57 rest and focus of the element:\n${sheetOf(rules)}`);
       }
       assert.ok(defects > 50, `R14-checker-57 the sheets hold a focus that shows nothing (${defects})`);
+    }
+  });
+  section("r14-checker-63", () => {
+    // R14-checker-63: a rule such as `button:focus-visible` covers a reset on a class when the file shows that every element with it is a button.
+    {
+      const [ring, reset, button] = ["button:focus-visible { outline: 3px solid lime }", ".btn { outline: none }", `<button class="btn">x</button>`];
+      const page = (css, body) => [`<!doctype html><html lang="en"><head><title>a</title><style>${css}</style></head><body>${body}</body></html>`, "a.html"];
+      const link = `<a class="btn" href="/">y</a>`;
+      const both = `${ring} ${reset}`;
+      for (const [name, [source, file], expected] of [
+        ["a page", page(both, button), 0],
+        ["the other order", page(`${reset} ${ring}`, button), 0],
+        ["one @layer", page(`@layer a { ${both} }`, button), 0],
+        [":focus", page(`${reset} button:focus { outline: 3px solid lime }`, button), 0],
+        ["an ancestor", page(`main :focus-visible { outline: 3px solid lime } ${reset}`, `<main><p>${button}</p></main>`), 0],
+        ["each tag has a rule", page(`a:focus-visible, ${ring} ${reset}`, button + link), 0],
+        ["a script that is about something else", page(both, `${button}<script>x.focus()</script>`), 0],
+        ["a box that takes no focus", [`<template><div><div :class="k">${button}</div></div></template><style scoped>${both}</style>`, "a.vue"], 0],
+        ["Vue, scoped", [`<template><div>${button}</div></template><style scoped>${both}</style>`, "a.vue"], 0],
+        ["Svelte", [`<div>${button}<Child /></div><style>${both}</style>`, "a.svelte"], 0],
+        ["a link has the class too", page(both, button + link), 1],
+        ["one is outside the ancestor", page(`main :focus-visible { outline: 3px solid lime } ${reset}`, `<main>${button}</main>${button}`), 1],
+        ["no element has it", page(both, "<button>x</button>"), 1],
+        ["the reset wins", page(`${ring} .btn.on { outline: none }`, `<button class="btn on">x</button>`), 1],
+        ["the ring is lost to another class", page(`button:focus-visible { box-shadow: 0 0 0 3px red } ${reset} .btn.on { box-shadow: 0 0 1px navy }`, `<button class="btn on">x</button>`), 1],
+        ["the rule leaves the class out", page(`button:focus-visible:not(.btn) { outline: 3px solid lime } ${reset}`, button), 1],
+        ["the ring has a condition", page(`@media print { ${ring} } ${reset}`, button), 1],
+        ["a stylesheet", [both, "a.css"], 1],
+        ["a part of a page", [`<style>${both}</style>${button}`, "a.html"], 1],
+        ["a template", page(both, `${button}{{ more }}`), 1],
+        ["an external script", page(both, `${button}<script src="a.js"></script>`), 1],
+        ["a script with the class", page(both, `${button}<script>x.classList.add("btn")</script>`), 1],
+        ["a handler with the class", page(both, `${button}<a href="/" onclick="this.className='btn'">x</a>`), 1],
+        ["a shadow root", page(ring, `<div><template shadowrootmode="open"><style>${reset}</style>${button}</template></div>`), 1],
+        ["Vue, not scoped", [`<template><div>${button}</div></template><style>${both}</style>`, "a.vue"], 1],
+        ["Vue, a component", [`<template><div>${button}<Child /></div></template><style scoped>${both}</style>`, "a.vue"], 1],
+        ["Vue, a class from the caller", [`<template><a href="/">${button}</a></template><style scoped>${both}</style>`, "a.vue"], 1],
+        ["a class from an expression", [`<div>${button}<a href="/" class={k}>x</a></div><style>${both}</style>`, "a.svelte"], 1],
+        ["Svelte, :global", [`<div>${button}</div><style>${ring} :global(.btn) { outline: none }</style>`, "a.svelte"], 1],
+      ]) assert.equal(totalOf(stateDefects(source, file), "no-outline-none"), expected, `R14-checker-63 ${name}: ${source}`);
+    }
+  });
+  section("r14-checker-64", () => {
+    // R14-checker-64: a selector with two states (`.a:hover:focus`) is compared with the element in the other state alone.
+    {
+      const [none, shown] = ["outline: none", "outline: none; box-shadow: 0 0 0 2px red"];
+      for (const [rules, expected] of [
+        [[[".a:focus", none], [".a:hover:focus", shown]], [1]],
+        [[[".a:focus", none], [".a:hover:focus", none]], [1, 2]],
+        [[[".a:focus", none], [".a:focus:active", shown]], [1]],
+        [[[".a:focus", none], [".a.on:focus:hover", shown]], [1]],
+        [[[".a:hover:focus", shown]], []],
+        [[[".a:hover", "box-shadow: 0 0 0 2px red"], [".a:hover:focus", shown]], [2]],
+        [[[".a:focus", shown], [".a:hover:focus", none]], []],
+        [[[".a:focus", shown], [".a:hover:focus", "outline: none; box-shadow: none"]], [2]],
+        [[[".a:hover", "background: navy"], [".a:focus", "outline: none; background: navy"]], []],
+      ]) {
+        const css = rules.map(([sel, body]) => `${sel} { ${body} }`).join("\n");
+        assert.deepEqual(Object.keys(stateDefects(css)).filter((k) => k.startsWith("no-outline-none")).map((k) => Number(k.split(":")[1])), expected, `R14-checker-64 ${css}`);
+      }
+    }
+  });
+  section("r14-checker-65", () => {
+    // R14-checker-65: what the comparison with rest reads, in the spellings of real code.
+    {
+      const [outline, hover] = ["no-outline-none", "no-hover-on-disabled"];
+      const dark = "@media (prefers-color-scheme: dark)";
+      const narrow = "@media (max-width: 600px)";
+      const blocks = (prop, [light, focus, night]) => `.i { ${prop}: ${light}; }\n.i:focus { outline: none; ${prop}: ${focus}; }\n${dark} {\n  .i { ${prop}: ${night}; }\n  .i:focus { outline: none; ${prop}: ${night}; }\n}`;
+      const count = ([css, file = "a.css"], rule) => totalOf(stateDefects(css, file), rule);
+      for (const [name, source, rule, expected] of [
+        // A hex color is no mixin.
+        ["hex", [".input { border: 1px solid #000080; }\n.input:focus { outline: none; border-color: #000080; }"], outline, 1],
+        ["hex and name", [".input { border: 1px solid navy; }\n.input:focus { outline: none; border-color: #000080FF; }"], outline, 1],
+        ["hex on hover", ["button { background: #0055cc; } button:enabled:hover { background: #444444; } button:disabled:hover { background: #333333; }"], hover, 1],
+        ["a Less mixin", [".b { border: 1px solid red; } .b:focus { outline: none; border-color: red; .ring(2px); }", "a.less"], outline, 0],
+        ["a Less mixin of a namespace", [".b { border: 1px solid red; } .b:focus { outline: none; border-color: red; #ns > .ring() !important; }", "a.less"], outline, 0],
+        ["an interpolated property", [".b { border: 1px solid red; } .b:focus { outline: none; border-color: red; #{$p}: 1px; }", "a.scss"], outline, 0],
+        ["a mixin in a nested rule", [".b { border: 1px solid red; } .b:focus { outline: none; border-color: red; .icon { @include x; } }", "a.scss"], outline, 1],
+        // Rest and focus of one block.
+        ["background in @media", [blocks("background", ["white", "gray", "black"])], outline, 1],
+        ["border in @media", [blocks("border", ["1px solid #fff", "1px solid #888", "1px solid #000"])], outline, 1],
+        ["shadow in @media", [blocks("box-shadow", ["0 0 1px #fff", "0 0 1px #888", "0 0 1px #000"])], outline, 1],
+        ["the look of rest in @media", [`.i { background: white; } .i:focus { outline: none; background: gray; } ${narrow} { .i:focus { outline: none; background: white; } }`], outline, 1],
+        ["a ring taken away in @media", [`.x:focus { outline: none; box-shadow: 0 0 0 2px red; } ${narrow} { .x:focus { box-shadow: none; } }`], outline, 1],
+        ["a variant without its border in @media", [`.x:focus { outline: none; border-color: navy; } ${narrow} { .x.on:focus { border: 0; } }`], outline, 1],
+        ["no focus on paper", [".x:focus { outline: none; box-shadow: 0 0 0 2px red; } @media print { .x:focus { box-shadow: none; } }"], outline, 0],
+        ["a reset for one color scheme", [`button:hover { background: navy; } ${dark} { button:disabled:hover { background: white; } }`], hover, 1],
+        // The place in the file decides, also in nested rules.
+        ["nested, disabled hover", [`.btn { background: var(--a); ${dark} { background: var(--b); &:hover:not(:disabled) { background: var(--c); } &:disabled:hover { background: var(--b); } } }`, "a.scss"], hover, 0],
+        ["nested, focus", [`.btn { border: 1px solid var(--a); ${dark} { border-color: var(--b); &:focus { outline: none; border-color: var(--b); } } }`, "a.scss"], outline, 1],
+        ["a declaration behind a nested rule", [`.btn { ${dark} { border-color: blue; &:focus { outline: none; border-color: blue; } } border: 1px solid red; }`], outline, 0],
+        // A border needs a style and a width, for each variant.
+        ["border: none", [".input { border: 1px solid var(--line); } .input.plain { border: none; } .input:focus { outline: none; border-color: var(--ink); }"], outline, 1],
+        ["border-width: 0", ["input { border: 1px solid var(--line); } input[type=search] { border-width: 0; } input:focus { outline: none; border-color: var(--ink); }"], outline, 1],
+        ["a variant without the tag", ["button.btn { outline: none; border: 1px solid red; } button.btn:focus { border-color: navy; } .btn.plain { border: none; }"], outline, 1],
+        ["a variant with another tag", ["button.btn { outline: none; border: 1px solid red; } button.btn:focus { border-color: navy; } a.btn.plain { border: none; }"], outline, 0],
+        ["a style is missing", [".x:focus { outline: none; border: 2px #00f; }"], outline, 1],
+        ["a zero length", [".x { border: 1px solid red; } .x:focus { outline: none; border-width: calc(0pt); }"], outline, 1],
+        ["a shadow without a color", [".x { border: 1px solid red; } .x:focus { outline: 0 none; border-color: red; box-shadow: 0 0 0 2px transparent; }"], outline, 1],
+        ...['[aria-selected="true"]', "[aria-selected='true']", "[aria-selected=true]"].flatMap((at) => [
+          [at, [`.tab { border-bottom: 2px solid transparent; } .tab${at} { border-bottom-color: navy; } .tab:focus { outline: none; }`], outline, 1],
+          [at, [`.tab { border-bottom: 2px solid transparent; } .tab${at} { border-bottom-color: navy; } .tab:focus { outline: none; border-bottom-color: navy; }`], outline, 1],
+          [at, [`.tab { border-bottom: 2px solid transparent; } .tab${at} { border-bottom-color: navy; } .tab:focus { outline: none; border-bottom-color: red; }`], outline, 0],
+        ]),
+        // A value that only the preprocessor knows is a change.
+        ...["background", "background-color", "border-color"].flatMap((prop) => [
+          ...["$b", "t.$c", "darken($a, 10%)", "map-get($m, a)", "color.adjust($a, $lightness: 5%)", "#{$b}"].map((value) => [`${prop}: ${value}`, [`.b { ${prop}: $a; &:focus { outline: none; ${prop}: ${value}; } }`, "a.scss"], outline, 0]),
+          ...["@c", "darken(@a, 10%)", "fade(@a, 20%)"].map((value) => [`${prop}: ${value}`, [`.b { ${prop}: @a; &:focus { outline: none; ${prop}: ${value}; } }`, "a.less"], outline, 0]),
+          [`${prop}, the same variable`, [`.b { ${prop}: $a; &:focus { outline: none; ${prop}: $a; } }`, "a.scss"], outline, 1],
+        ]),
+        ["a gradient", [".b:focus { outline: none; background: linear-gradient($a, $b); }", "a.scss"], outline, 1],
+        // One decision for the class attribute, `@apply` and a rule with `@apply`.
+        ...[["border border-gray-300", "border-blue-500", 0], ["border border-blue-500", "border-blue-500", 1], ["border-0", "border-blue-500", 1], ["border-b", "border-blue-500", 0], ["border bg-red-500", "bg-red-500", 1], ["border !border-red-500", "border-blue-500", 1]].flatMap(([rest, focus, expected]) => [
+          [`class ${rest} ${focus}`, [`export const A = () => <button type="button" className="${rest} focus:outline-none focus:${focus}">x</button>;`, "a.tsx"], outline, expected],
+          [`@apply ${rest} ${focus}`, [`.btn { @apply ${rest} focus:outline-none focus:${focus}; }`], outline, expected],
+          [`:focus @apply ${rest} ${focus}`, [`.btn { @apply ${rest}; } .btn:focus { @apply outline-none ${focus}; }`], outline, expected],
+        ]),
+        ["@apply and !important", [".b { @apply border focus:outline-none focus:border-blue-500; border-color: red !important; }"], outline, 1],
+        // One comparison and one list of properties for the hover.
+        ["none and transparent", [".btn { background: none; } .btn:hover { background: #eee; } .btn:disabled:hover { background-color: transparent; }"], hover, 0],
+        ["a transition", [".btn { color: red; } .btn:hover { color: blue; transition: color 0.1s; } .btn:disabled { color: gray; }"], hover, 0],
+        // `.x:focus` shows the focus of `.x.on`, although it shows none on `.x.other`.
+        ["the variant of another reset", [".x.on { outline: none; } .x:focus { border-color: navy; } .x.other { border-color: navy; }"], outline, 0],
+        ["the border of a wrapper", [".w { border: 1px solid red; } .w:focus-within { border-color: red; } .w .x:focus { outline: none; }"], outline, 1],
+      ]) assert.equal(count(source, rule), expected, `R14-checker-65 ${name}: ${source[0]}`);
+      assert.match(scanUiContent(".btn { @apply border border-red-500 focus:outline-none focus:border-red-500; }", "a.css").active[0].message, /without paired/, "R14-checker-65 the message names no CSS declaration that the file does not have");
+    }
+  });
+  section("r14-checker-66", () => {
+    // R14-checker-66: random sheets in the spellings of real code, against a cascade of their own.
+    {
+      let seed = 66;
+      const random = (n) => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) % n;
+      };
+      const pick = (list) => list[random(list.length)];
+      const times = (n, make) => Array.from({ length: n }, make);
+      const spellings = {
+        navy: ["navy", "#000080", "#000080FF", "rgb(0,0,128)", "rgb(0 0 128)", "hsl(240, 100%, 25.1%)"],
+        red: ["red", "#f00", "#F00", "#ff0000", "#f00f", "rgb(255 0 0 / 1)", "hsl(0deg 100% 50%)"],
+        pale: ["#eef", "#EEEEFF", "rgb(238 238 255)"],
+        lch: ["oklch(0.6 0.1 200)"],
+        a: ["var(--a)", "var( --a )"],
+        fallback: ["var(--a, #fff)", "var(--a,#fff)"],
+        none: ["transparent", "#0000", "#ffffff00", "rgba(255,0,0,0)", "rgb(0 0 0 / 0)"],
+      };
+      /** `[text, { property: value }]` */
+      const declaration = () => {
+        const color = pick(Object.keys(spellings));
+        const text = pick(spellings[color]);
+        const width = pick(["1px", "2px"]);
+        return pick([
+          () => [["border-color", text], { color }],
+          () => [["border", pick([`${width} solid ${text}`, `solid ${width} ${text}`, `${text} ${width} solid`])], { width, style: "solid", color }],
+          () => pick([[["border", "none"], { width: "medium", style: "none", color: "text" }], [["border", "0"], { width: "0", style: "none", color: "text" }], [["border-width", pick(["0", "0px"])], { width: "0" }], [["border-style", "none"], { style: "none" }]]),
+          () => [["box-shadow", `0 0 0 2px ${text}`], { shadow: color }],
+          () => [["box-shadow", "none"], { shadow: "none" }],
+          () => [[pick(["background", "background-color"]), text], { background: color }],
+        ])();
+      };
+      const utilities = [["border", { width: "1px" }], ["border-2", { width: "2px" }], ["border-0", { width: "0" }], ["border-red-500", { color: "red" }], ["border-blue-500", { color: "blue" }], ["border-transparent", { color: "none" }], ["bg-red-500", { background: "red" }], ["bg-blue-500", { background: "blue" }], ["bg-transparent", { background: "none" }], ["ring-2", { shadow: "2" }], ["ring-4", { shadow: "4" }], ["ring-0", { shadow: "none" }]];
+      const written = ([prop, value]) => pick([`${prop}: ${value}`, `${prop}:${value}`, `${prop.toUpperCase()}: ${value}`, `${prop}: /* a; b */ ${value}`]);
+      const block = "@media (max-width: 600px)";
+      const variants = { on: [".on"], selected: ["[aria-selected=true]", '[aria-selected="true"]', "[aria-selected='true']"] };
+      const run = (group, file, isNested) => {
+        const rules = [];
+        const bodyOf = (rule, isPlain) => {
+          const set = {};
+          const isOff = !isPlain && random(4) > 0 && (rule.isFocus || random(3) === 0);
+          const texts = [];
+          for (const [text, values] of times(1 + random(2), group === "apply" ? () => pick(utilities) : declaration)) {
+            if (group === "apply" && Object.keys(values).some((key) => key in set)) continue;
+            Object.assign(set, values);
+            texts.push(group === "apply" ? text : written(text));
+          }
+          if (isOff) set.off = "1";
+          rules.push({ ...rule, set });
+          if (group === "apply") return `{ @apply ${[...texts, ...(isOff ? ["outline-none"] : [])].join(" ")}; }`;
+          if (isOff) texts.splice(random(texts.length + 1), 0, pick(["outline: 0", "outline:none", "outline-style: none", "outline: 0 none"]));
+          return isPlain ? `${texts.join("; ")};` : pick([`{${texts.join(";")}}`, `{ ${texts.join("; ")}; }`, `{ ${texts.join("; /* .x; #a */ ")} }`]);
+        };
+        const ruleFor = (isIn, selector) => {
+          const variant = random(5) < 2 ? pick(Object.keys(variants)) : null;
+          const isFocus = random(2) === 1;
+          return `${selector}${variant ? pick(variants[variant]) : ""}${isFocus ? ":focus" : ""} ${bodyOf({ variant, isFocus, isIn })}`;
+        };
+        const nested = (isIn) => {
+          let hasRule = false;
+          return times(1 + random(3), () => {
+            const kind = random(6);
+            if (kind < 2 && !(hasRule && file === "a.less")) return bodyOf({ variant: null, isFocus: false, isIn }, true);
+            hasRule = true;
+            return kind < 5 || isIn ? ruleFor(isIn, "&") : `${block} { ${nested(true)} }`;
+          }).join(" ");
+        };
+        const css = isNested
+          ? times(1 + random(2), () => `.x { ${nested(false)} }`).join("\n")
+          : times(2 + random(4), () => (group === "media" && random(5) < 2 ? `${block} { ${ruleFor(true, ".x")} }` : ruleFor(false, ".x"))).join("\n");
+        const looks = (variant, isFocused, isIn) => {
+          const style = {};
+          for (const rule of rules) {
+            if ((rule.isIn && !isIn) || (rule.isFocus && !isFocused) || (rule.variant && rule.variant !== variant)) continue;
+            const weight = 1 + (rule.variant ? 1 : 0) + (rule.isFocus ? 1 : 0);
+            for (const [key, value] of Object.entries(rule.set)) if (!style[key] || weight >= style[key].weight) style[key] = { value, weight };
+          }
+          return Object.fromEntries(Object.entries(style).map(([key, { value }]) => [key, value]));
+        };
+        const isSeen = (key, look) => (/^(?:width|style|color)$/.test(key) ? look.color !== "none" && look.width !== "0" && look.style !== "none" : look[key] !== "none");
+        const isLost = [false, true].some((isIn) => [null, ...Object.keys(variants)].some((variant) => {
+          if (variant && !rules.some((rule) => rule.variant === variant && (isIn || !rule.isIn))) return false;
+          if (isIn && !rules.some((rule) => rule.isIn && (rule.isFocus || rule.set.off) && (!rule.variant || rule.variant === variant))) return false;
+          const [rest, focus] = [looks(variant, false, isIn), looks(variant, true, isIn)];
+          return focus.off && !Object.keys(focus).some((key) => key !== "off" && focus[key] !== rest[key] && isSeen(key, focus));
+        }));
+        assert.equal(totalOf(stateDefects(css, file), "no-outline-none") > 0, isLost, `R14-checker-66 ${group}, ${file}:\n${css}`);
+        return isLost;
+      };
+      for (const [group, file, isNested] of [["rules", "a.css", false], ["media", "a.css", false], ["apply", "a.css", false], ["nested", "a.css", true], ["nested", "a.scss", true], ["nested", "a.less", true]]) {
+        const lost = times(200, () => run(group, file, isNested)).filter(Boolean).length;
+        assert.ok(lost > 25 && lost < 175, `R14-checker-66 ${group}, ${file}: the sheets hold both results (${lost})`);
+      }
     }
   });
   section("r14-checker-58", () => {
