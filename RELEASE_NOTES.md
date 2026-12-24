@@ -135,6 +135,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf fix` moves `focus:ring-offset-*` and `focus:ring-inset` to `focus-visible:` together with the `focus:ring-*` classes next to them.
 - `dsaf/no-outline-none-naked` no longer accepts a style on `[aria-selected="true"]` as the focus style of an element without an outline. A selected item is not always the focused one.
 - In styled-components and Emotion templates, a component or class name in a selector (`${Icon}:focus`, `& ${Icon}`, `.${size}`) is read as a class would be. A focus ring for another component, or for the styled element around it, no longer hides `outline: none` on it, so new findings can appear. A ring for the same component counts, nested or not, and so does one in its own template in the same file. Messages show `${Icon}` where they had a gap.
+- `dsaf/no-outline-none-naked` reports `outline: none` on `:where(…)` with a list of selectors, such as `:where(.card, button)`, when no focus style covers them. Before, any focus style in the file was enough. Only the reset of every element, `:where(*)`, is still accepted that way.
 
 ### Hardening and fixes
 
@@ -234,6 +235,9 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf fix` changes only the focus styles that `dsaf check` reports. In a minified file it could also change a `focus:ring-*` class of another rule on the same line.
 - `dsaf fix` lists a focus outline reset that is still a finding after the ring was added, because another focus rule for the element can take the ring away.
 - An error that has several lines can be read and pasted. When DSAF cannot edit a Codex `config.toml`, `dsaf setup` and `dsaf mcp install` print the `[mcp_servers.dsaf]` table to add by hand on lines of its own, and an option without its value gives one plain line. Before, the line breaks were printed as `\x0a`. `dsaf hook install` now escapes control characters in the hook command and the path that it prints.
+- `dsaf/no-outline-none-naked` accepts a focus style on a child, a sibling or a `::before`/`::after` of the focused element in styled-components and Emotion templates, `createGlobalStyle` and style objects, as it does in stylesheets.
+- `dsaf/no-outline-none-naked` accepts an outline behind `:not(:disabled)`, `:not([disabled])` or `:enabled`, and Tailwind `enabled:focus-visible:ring-2` and `not-disabled:focus-visible:ring-2`, as the focus style of the element: a disabled control cannot take the focus.
+- The focus rules read `[aria-pressed=true]`, `[aria-pressed='true']` and `[aria-pressed="true"]` as one selector.
 
 ## v2026.12.15 (2026-12-19)
 
