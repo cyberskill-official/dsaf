@@ -3,9 +3,11 @@
  *   - What only a run with --scope finds is of the rules that docs/concepts.md names, and each of these is seen here.
  *   - Once that is accepted, a harmless change (a rename, or `write` and `prune` of the project or of each package) gives no
  *     new finding, for the project and for each package.
+ *   - When a package is removed, `prune` of the project leaves no entry of its scope.
+ * R14-gate-81: the same for an entry of every rule, whatever the run looked for.
  */
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
@@ -14,6 +16,8 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const { runAuditPipeline } = await import("../../skill/scripts/audit-pipeline.mjs");
 const { diffFindingsAgainstBaseline, identityOfRule, isScopeOnlyRule, needsWholeRun, withoutOverruled, writeFindingBaseline } = await import("../../skill/scripts/audit-diff.mjs");
+const { checkTarget } = await import("../../skill/scripts/dsaf-hook.mjs");
+const { scanTarget } = await import("../../skill/scripts/audit-tokens.mjs");
 const { loadConfig } = await import("../../skill/scripts/config.mjs");
 const { RULE_CATALOG } = await import("../../skill/scripts/ci-report.mjs");
 
@@ -78,7 +82,7 @@ const rewrite = (command, scope) => {
     report = withoutOverruled(report, whole, dir);
     diff = compare();
   }
-  const kept = { entries: [...(diff.notJudgedEntries ?? []), ...(diff.waivedEntries ?? [])], ...diff.rewrite };
+  const kept = { entries: [...(diff.notJudgedEntries ?? []), ...diff.rewrite.grown, ...(diff.waivedEntries ?? [])], ...diff.rewrite };
   writeFindingBaseline(command === "write" ? report : diff.baselinedFindings, base, { repoRoot: dir, rootDir: root, whole, allowIncrease: true, ...(command === "write" ? {} : { run: report, keep: kept }) });
 };
 const filesIn = (from, rel = "") =>
@@ -107,6 +111,7 @@ test("R14-gate-79: a baseline of two packages, by project and by scope", () => {
   const today = process.env.DSAF_TEST_TODAY;
   process.env.DSAF_TEST_TODAY = "2026-06-15";
   const onlyInScope = new Map();
+  const removed = new Set();
   const wrong = [];
   try {
     const rules = [...new Set([...namesIn(HERE).filter((rule) => existsSync(join(HERE, rule, "invalid"))), ...Object.keys(EXTRA)])];
@@ -139,10 +144,14 @@ test("R14-gate-79: a baseline of two packages, by project and by scope", () => {
         CHANGES[name]();
         for (const scope of ["", ...scopes]) {
           for (const f of gate(scope).newFindings) {
-            const canMove = ["place", "token"].includes(identityOfRule(f.ruleId).kind);
-            if (canMove || !name.includes("renamed")) wrong.push(`${rule}, ${name}, ${scope || "the project"}: ${f.ruleId} ${f.file}`);
+            if (canMove(f.ruleId) || !name.includes("renamed")) wrong.push(`${rule}, ${name}, ${scope || "the project"}: ${f.ruleId} ${f.file}`);
           }
         }
+        const ofScopes = () => JSON.parse(readFileSync(base, "utf8")).entries.filter((e) => e.scope);
+        for (const e of ofScopes()) if (e.scope === PACKAGES[0]) removed.add(e.ruleId);
+        rmSync(join(dir, PACKAGES[0]), { recursive: true, force: true });
+        rewrite("prune");
+        for (const e of ofScopes()) if (e.scope === PACKAGES[0]) wrong.push(`${rule}, ${e.scope} removed: prune keeps ${e.ruleId} ${e.file}`);
       }
     });
   } finally {
@@ -151,6 +160,7 @@ test("R14-gate-79: a baseline of two packages, by project and by scope", () => {
     else process.env.DSAF_TEST_TODAY = today;
   }
   assert.deepEqual(wrong, []);
+  for (const id of ["component-parity-gap", "story-coverage-gap", "adoption-low", "design-md-broken-ref", "waiver-receipt-drift", "bilingual-parity-gap"]) assert.ok(removed.has(`dsaf/${id}`), `control: an entry of ${id} lost its directory`);
 
   const docs = readFileSync(join(HERE, "../../docs/concepts.md"), "utf8");
   const table = /\| Only a scan of the scope can find \| Rules \|\n.*\n((?: *\|.*\n)+)/.exec(docs)?.[1];
@@ -160,4 +170,100 @@ test("R14-gate-79: a baseline of two packages, by project and by scope", () => {
   assert.deepEqual([...onlyInScope].filter(([id]) => isNamed(id).length === 0), [], "found with --scope only, and not named in docs/concepts.md");
   assert.deepEqual(named.filter((name) => ![...onlyInScope.keys()].some((id) => isNamed(id).includes(name))), [], "named in docs/concepts.md, and never found with --scope only");
   assert.deepEqual(Object.keys(RULE_CATALOG).filter((id) => isScopeOnlyRule(id) !== isNamed(id).length > 0), [], "the notice is for the rules of docs/concepts.md");
+});
+
+const canMove = (id) => ["place", "token"].includes(identityOfRule(id)?.kind);
+test("R14-gate-81: an entry whose scope is gone is resolved, whatever its rule", () => {
+  const root = mkdtempSync(join(tmpdir(), "dsaf-baseline-lost-"));
+  const [dir, base] = [join(root, "project"), join(root, "baseline.json")];
+  const [SCOPE, OTHER] = ["packages/ds", "packages/app"];
+  // Every rule with a finding outside of the browser audit, a custom rule that the run does not have, and a rule of no release.
+  const rules = [...Object.keys(RULE_CATALOG).filter((id) => identityOfRule(id)?.kind !== "browser"), "acme/no-longer-there", "dsaf/no-longer-there"];
+  const entry = (ruleId, i, scope) => ({ ruleId, tier: "reflex", file: `${scope}/${/design-md/.test(ruleId) ? "DESIGN.md" : /waiver-(?:expired|receipt)/.test(ruleId) ? ".dsaf/waivers.json" : /dtcg|token/.test(ruleId) ? "x.tokens.json" : "src/x.css"}`, snippetHash: `s:${String(i).padStart(16, "0")}`, occurrence: 0, scope });
+  const files = { "package.json": '{"name":"m","private":true,"workspaces":["packages/*"]}', [`${OTHER}/src/a.css`]: ".a { margin: 0; }\n", [`${SCOPE}/src/a.css`]: ".a { margin: 0; }\n", "legacy/old.tokens.json": "{}", "legacy/old.css": ".l { margin: 0; }\n" };
+  const audit = (options = {}) => runAuditPipeline({ target: dir, maxFindingsInSummary: 0, failOn: "none", failOnUnanalysed: false, config: { ignores: ["legacy/**"], ...options.config }, ...(options.scope ? { scope: options.scope } : {}) });
+  const doc = { schema: "dsaf-finding-baseline/2", version: 2, entries: [SCOPE, OTHER].flatMap((scope) => rules.map((id, i) => entry(id, i, scope))) };
+  const judge = (report) => {
+    const diff = diffFindingsAgainstBaseline(report, doc, { repoRoot: dir, warnMismatch: false, baselinePath: base });
+    const [kept, gone] = [diff.notJudgedEntries ?? [], diff.resolvedBaselineEntries].map((list) => (scope) => list.filter((e) => e.scope === scope).map((e) => e.ruleId).sort());
+    return { kept, gone };
+  };
+  const all = [...rules].sort();
+  const off = { rules: Object.fromEntries(Object.keys(RULE_CATALOG).filter((id) => /css-proliferation|component-parity-gap|named-color/.test(id)).map((id) => [id, "off"])) };
+  // One run of each kind. `isWhole`: it is of the whole project and makes every scan.
+  const runs = () => [
+    ["audit", audit(), true],
+    ["audit, rules off", audit({ config: off }), true],
+    ["audit --scope of another package", audit({ scope: OTHER }), false],
+    ["hook check", checkTarget(dir, {}), false],
+    ["tokens", scanTarget(dir, {}), false],
+  ];
+  try {
+    put(dir, files);
+    for (const [name, report] of runs()) assert.deepEqual(judge(report).gone(SCOPE), [], `${name}: the directory is there, and nobody looked at it alone`);
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const parent = join(dir, "packages");
+      const reports = runs();
+      chmodSync(parent, 0);
+      try {
+        for (const [name, report] of reports) assert.deepEqual(judge(report).gone(SCOPE), [], `${name}: a directory that cannot be read is not gone`);
+      } finally {
+        chmodSync(parent, 0o755);
+      }
+    }
+    for (const how of ["removed", "renamed"]) {
+      rmSync(dir, { recursive: true, force: true });
+      put(dir, files);
+      if (how === "removed") rmSync(join(dir, SCOPE), { recursive: true });
+      else renameSync(join(dir, SCOPE), join(dir, "packages/ui"));
+      for (const [name, report, isWhole] of runs()) {
+        const { kept, gone } = judge(report);
+        // Code and tokens can be in a file that such a run did not look at.
+        assert.deepEqual(kept(SCOPE), isWhole ? [] : all.filter(canMove), `${name}, ${how}: kept`);
+        assert.deepEqual(gone(SCOPE), isWhole ? all : all.filter((id) => !canMove(id)), `${name}, ${how}: resolved`);
+        if (!name.includes("--scope")) assert.deepEqual(gone(OTHER), [], `${name}, ${how}: the other package is there`);
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // A renamed package is another one: what is about the package is new there, and the entries of the old name go.
+  const site = mkdtempSync(join(tmpdir(), "dsaf-baseline-renamed-"));
+  try {
+    const file = join(site, "baseline.json");
+    const at = join(site, "project");
+    put(join(at, SCOPE), {
+      "package.json": JSON.stringify({ name: "@acme/ui", version: "1.0.0", main: "src/index.ts", peerDependencies: { react: "*" } }),
+      ".storybook/main.ts": "export default {};\n",
+      "tokens/base.tokens.json": JSON.stringify({ ink: { $type: "color", a: { $value: "#112233" } } }),
+      ...story("Button"),
+      ...story("Card"),
+      "src/index.ts": 'export * from "./components/Button";\nexport * from "./components/Card";\n',
+    });
+    put(at, { "package.json": '{"name":"m","private":true,"workspaces":["packages/*"],"dependencies":{"@mui/material":"5"}}', [`${OTHER}/a.css`]: ".a { margin: 0; }\n" });
+    const scan = (scope, more = {}) => runAuditPipeline({ target: at, scope, maxFindingsInSummary: 0, failOn: "none", failOnUnanalysed: false, ...more });
+    const parity = (list) => list.filter((f) => f.ruleId === "dsaf/component-parity-gap").length;
+    writeFindingBaseline(scan(SCOPE), file, { repoRoot: at, rootDir: site, allowIncrease: true, whole: scan() });
+    assert.equal(parity(JSON.parse(readFileSync(file, "utf8")).entries.filter((e) => e.scope === SCOPE)), 2, "control: an entry of the scope");
+    renameSync(join(at, SCOPE), join(at, "packages/ui"));
+    const diff = scan("packages/ui", { findingBaselinePath: file }).findingBaselineDiff;
+    assert.deepEqual([parity(diff.newFindings), parity(diff.resolvedBaselineEntries)], [2, 2], "renamed: new, and the old one is resolved");
+
+    // Accepted without --scope: the package makes the project a design system, and without the package it is none.
+    renameSync(join(at, "packages/ui"), join(at, SCOPE));
+    put(at, { "package.json": files["package.json"] });
+    rmSync(file);
+    writeFindingBaseline(scan(), file, { repoRoot: at, rootDir: site, allowIncrease: true });
+    const accepted = JSON.parse(readFileSync(file, "utf8")).entries.filter((e) => !canMove(e.ruleId));
+    assert.deepEqual([parity(accepted), accepted.some((e) => e.scope)], [2, false], "control: entries without a scope");
+    const without = () => scan(undefined, { findingBaselinePath: file }).findingBaselineDiff;
+    put(at, { "package.json": '{"name":"m","private":true,"workspaces":["packages/*"],"dependencies":{"@mui/material":"5"}}' });
+    assert.equal(parity(without().resolvedBaselineEntries), 0, "no design system now, and the package is there: only a run of the package can tell");
+    rmSync(join(at, SCOPE), { recursive: true });
+    const { notJudgedEntries = [], resolvedBaselineEntries } = without();
+    assert.deepEqual([parity(resolvedBaselineEntries), notJudgedEntries.filter((e) => e.file.startsWith(`${SCOPE}/`))], [2, []], "the package is removed");
+  } finally {
+    rmSync(site, { recursive: true, force: true });
+  }
 });

@@ -1800,14 +1800,15 @@ export function runAuditPipeline(optsArg = {}) {
     profiled = fileKindDemotion.findings;
     Object.assign(hookRes.files, fileKindFilesSection(fileKindDemotion));
     // D5: central .dsaf/waivers.json over the merged findings of every scanner (final tiers, after profile and config).
-    const centralWaivers = applyCentralWaivers(profiled, opts.waivers || null, {
+    const waiverOptions = {
       allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
       profile: gateProfile,
       ruleSet: earlyRuleSet || null,
       config: cfg,
       reportRoot: target,
       absPath: (f) => resolve(target, String(f.file || "")),
-    });
+    };
+    const centralWaivers = applyCentralWaivers(profiled, opts.waivers || null, waiverOptions);
     waivedTotal += centralWaivers.waived.length;
     waivedFindings.push(...centralWaivers.waived);
     waivedFloor += centralWaivers.waived.filter(isFloor).length;
@@ -1838,6 +1839,7 @@ export function runAuditPipeline(optsArg = {}) {
       includeDemos: opts.includeDemos,
       rtl: opts.rtl,
     };
+    let mergeBase = null;
     // --changed-lines: mark every finding; only "pre-existing" ones are left out of the gate below.
     if (changedLineMap) {
       const rtKey = (f) => `${f.ruleId}\0${f.file || ""}\0${f.line || 0}\0${f.message || ""}`;
@@ -1845,7 +1847,7 @@ export function runAuditPipeline(optsArg = {}) {
       classifyFindingsByChangedLines(rawFindingsWithPersonas, changedLineMap, target, {
         isProjectFinding: (f) => rtKeys.has(rtKey(f)),
       });
-      confirmPreExisting(changedLineMap, target, [rawFindingsWithPersonas], ({ files, was, wanted }) => {
+      mergeBase = confirmPreExisting(changedLineMap, target, [rawFindingsWithPersonas], ({ files, was, wanted }) => {
         const dsCss = normalizedDsCss.flatMap((p) => p.split(",")).map((p) => was(p) || was(resolve(scopedDir, p.trim()))).filter(Boolean);
         const dir = files.every((name) => isSameOrUnder(scopedDir, resolve(target, name))) ? scopedDir : target; // a file moved into --scope
         // Most findings come from the per-file rules alone. Then the phases that read the whole repository stay out of it.
@@ -1853,7 +1855,8 @@ export function runAuditPipeline(optsArg = {}) {
         if (!wanted.some((f) => f.ruleId === "dsaf/unused-ignore" || otherPhaseKeys.has(phaseKey(f)))) {
           const { precollectedFiles: _walk, readText: _cache, ...options } = hookOptions;
           const old = checkTarget(dir, { ...options, dsCss, onlyFiles: files, jobs: 1, cacheDir: null, vendoredDetectOnly: false });
-          return [old.active.map((f) => ({ ...f, file: relative(target, resolve(dir, String(f.file))) }))];
+          const fromTarget = (list) => list.map((x) => ({ ...x, ...(x.file ? { file: slashPath(relative(target, resolve(dir, String(x.file)))) } : { path: slashPath(relative(target, resolve(dir, String(x.path)))) }) }));
+          return Object.assign([fromTarget(old.active)], { waived: fromTarget(old.waived), files: Object.fromEntries(["failed", "skipped", "excluded", "generated"].map((kind) => [kind, fromTarget(old.files?.[kind] ?? [])])) });
         }
         const designMdPath = opts.designMdPath && was(resolvedDesignMdPath); // the file, also when the option names its directory
         const old = runAuditPipeline({
@@ -1864,8 +1867,15 @@ export function runAuditPipeline(optsArg = {}) {
           ...(dir === target ? {} : { scope: normScope }),
           onlyFiles: files,
         });
-        return [old.ciFindings];
-      });
+        return Object.assign([old.ciFindings], { waived: old.waivedFindings, files: old.files });
+      }, findingBaselineDoc ? { waived: waivedFindings, scope: normScope, baseline: resolve(opts.findingBaselinePath) } : {});
+      // The scan of the merge base does not read central waivers. Those of now count there too.
+      if (mergeBase && opts.waivers) {
+        const { active, waived } = mergeBase.view(() => applyCentralWaivers(mergeBase.findings, opts.waivers, waiverOptions));
+        const isActive = new Set(active);
+        mergeBase.findings = mergeBase.findings.filter((f) => isActive.has(f));
+        mergeBase.waived.push(...waived);
+      }
     }
     const isGating = (f) => f.scope !== "pre-existing";
 
@@ -1901,7 +1911,7 @@ export function runAuditPipeline(optsArg = {}) {
           ruleSet: opts.ruleSet || cfg?.ruleSet,
           run,
           warnMismatch,
-          ...(changedLineMap ? { basePathOf: (file) => changedLineMap.baseOf(file).path, isNewPath: changedLineMap.isNewPath, baseTextOf: (file) => changedLineMap.readBaseHead(file, Infinity) } : {}),
+          base: mergeBase,
         });
       let bDiff = compare(run);
       // A new finding that can come from what --scope leaves out, such as a use of a token in another package, or an entry that
@@ -2356,6 +2366,7 @@ export function renderCheckSummary(summary) {
     `DSAF Check (${status}) — Mode ${r.recommendedMode || "P"} (${r.surfaceMode || "persuade"}) · Compliance: ${complianceStr}${adoptPart}${diffPart}${basePart}`,
     `Floor blockers: ${cg.floor} · Reflex warnings: ${cg.reflex} · Personas checked: ${summary.personas?.count ?? 0}`,
   ];
+  if (summary.findingBaselineDiff?.notice) lines.push(`Baseline: ${summary.findingBaselineDiff.notice}`);
   if (policyLine(summary)) lines.push(`Policy: ${policyLine(summary)}`);
   if (changedPolicyFiles(summary).length > 0) lines.push(`Policy changed in this diff: ${changedPolicyFiles(summary).join(", ")} — review it: it decides what this gate reports`);
   const cl = summary.changedLines;

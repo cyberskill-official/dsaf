@@ -279,8 +279,6 @@ export function gitChangedLines(dir, baseRef, { label = "--changed-lines", fromR
       line: (n) => (hunks.get(rel) || []).reduce((at, [start, count, oldCount]) => (n >= start + Math.max(count, 1) ? at + oldCount - count : at), n),
     };
   });
-  // Whether the merge base had no file of that name: it was added, copied or renamed to it since.
-  define("isNewPath", (relPath) => /^(?:added|untracked|copied|renamed)$/.test(files.get(ownName(String(relPath || "")))?.status ?? ""));
   // The first `maxBytes` bytes of a file as it was at the merge base (path as in `files`, or a renamed file's `from`),
   // or null when it did not exist there or cannot be read. Not enumerable: it never reaches a serialised report.
   Object.defineProperty(result, "readBaseHead", {
@@ -372,7 +370,8 @@ function readBaseEntries(changed, root, target) {
       return false; // also ENOTDIR: a file now has the name of a directory that was left out
     }
   };
-  const entries = new Map();
+  const [submodules, untracked] = [[], new Set()];
+  const entries = Object.assign(new Map(), { submodules, untracked });
   const blobs = [];
   const raw = git(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=dirty", changed.mergeBase, "--"]).split("\0");
   for (let i = 0; i + 1 < raw.length; i += 2) {
@@ -381,15 +380,18 @@ function readBaseEntries(changed, root, target) {
     const path = gitName(raw[i + 1]);
     // Names no checkout would write can be in a tree made by hand: a directory listing with ".." in it never ends.
     if (/(?:^|\/)(?:\.{0,2}|\.git)(?:\/|$)/i.test(path) || (sep === "\\" && path.includes("\\"))) continue;
-    if (m[1] === "160000" && m[2] === "160000") continue; // a moved submodule: its files count as changed anyway
+    if (m[1] === "160000" && m[2] === "160000") {
+      submodules.push(path); // a moved submodule: its files count as changed anyway
+      continue;
+    }
     if (m[2] !== "000000" && !isThere(join(root, raw[i + 1]))) continue; // left out by a sparse checkout
     const type = m[1] === "120000" ? "link" : "file";
-    entries.set(path, m[1] === "000000" || m[1] === "160000" ? null : { type, id: m[3] });
+    entries.set(path, m[1] === "000000" || m[1] === "160000" ? null : { type, id: m[3], isGone: m[2] === "000000" });
     if (entries.get(path)) blobs.push(entries.get(path));
   }
   for (const p of git(["ls-files", "--others", "--exclude-standard", "-z"]).split("\0")) {
     const path = gitName(p.replace(/\/$/, ""));
-    if (path && !entries.has(path)) entries.set(path, null); // one that is there was only taken out of the index
+    if (path && !entries.has(path)) untracked.add(path) && entries.set(path, null); // one that is there was only taken out of the index
   }
   if (blobs.length === 0) return entries;
 
@@ -449,15 +451,37 @@ const TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
  * `scan` throw counts as absent at the merge base, and `scan` runs again without it. When the error names none, there are
  * no old findings: a file taken away by guess could make one up, because a stylesheet or a waiver can also be what kept a
  * finding away. A failure of git itself still throws.
+ *
+ * With a finding baseline, `opts.baseline` is its path, `opts.waived` the list of the waived findings, and `opts.scope` the
+ * directory of --scope. Then it also returns what the comparison needs of the merge base (assignFromBase in audit-diff.mjs),
+ * or null when no finding of `lists[0]` is in a file that the diff touches; `scan` runs for all those files, and its result
+ * has the lists `waived` and `files`. A finding of another file was there as it is now.
  */
-export function confirmPreExisting(changed, baseDir, lists, scan) {
+export function confirmPreExisting(changed, baseDir, lists, scan, opts = {}) {
   const dir = resolve(baseDir);
   const root = canonPathSimple(changed.repoRoot);
   const target = canonPathSimple(baseDir);
   const wanted = lists.map((list) => list.filter((f) => f.scope === "pre-existing" && changed.entryFor(findingRel(f, baseDir))));
-  if (wanted.every((list) => list.length === 0)) return;
-  const names = new Set(wanted.flat().flatMap((f) => [findingRel(f, baseDir), changed.baseOf(findingRel(f, baseDir)).path]));
+  const entryOf = (f) => (f.scope === "project" || !f.file ? null : changed.entryFor(findingRel(f, baseDir)));
+  // What git ignores is no part of the change. It counts as unchanged here, and the baseline has the last word.
+  const isIgnored = (f) => entryOf(f)?.status === "ignored";
+  const isTouched = (f) => Boolean(entryOf(f)) && !isIgnored(f);
+  const isFull = Boolean(opts.waived) && lists[0].some(isTouched);
+  if (!isFull && wanted.every((list) => list.length === 0)) return null;
   const entries = readBaseEntries(changed, root, target);
+  const asked = isFull ? [lists[0], opts.waived].flat().filter(isTouched) : wanted.flat();
+  const names = new Set(asked.flatMap((f) => [findingRel(f, baseDir), changed.baseOf(findingRel(f, baseDir)).path]));
+  if (isFull) {
+    const inScope = opts.scope ? resolve(target, opts.scope) : target;
+    for (const [path, entry] of entries) {
+      const full = join(root, path);
+      const rel = entry?.type === "file" && isWithinDirCaseSafe(inScope, full) ? posixRel(target, full) : "";
+      if (rel && (entry.isGone || changed.entryFor(rel))) names.add(rel); // not one that differs in its line ends alone
+    }
+  }
+  // Nobody knows since when an untracked baseline is there (CI can get it from the base branch): the change did not write it.
+  const baselineAt = isFull && posixRel(root, canonPathSimple(opts.baseline));
+  if (entries.untracked.has(baselineAt)) entries.delete(baselineAt);
   let gitError = null;
   for (const entry of entries.values()) {
     if (!entry) continue;
@@ -503,7 +527,7 @@ export function confirmPreExisting(changed, baseDir, lists, scan) {
   const lineOf = (f) => (Number.isInteger(Number(f.line)) && Number(f.line) >= 1 ? Number(f.line) : 0);
   const view = () => withBaseView(root, entries, () => {
     const results = scanBase({
-      wanted: wanted.flat(),
+      wanted: isFull ? lists[0].filter(isTouched) : wanted.flat(),
       files: { has: (abs) => names.has(posixRel(dir, abs)), every: (test) => [...names].every(test) },
       was: (p) => {
         const now = [baseDir, "."].map((d) => resolve(d, String(p).trim()));
@@ -511,15 +535,16 @@ export function confirmPreExisting(changed, baseDir, lists, scan) {
         return [...now, ...from].find((x) => existsSync(x)) || null;
       },
     });
-    return results?.map((list) => {
+    return results && Object.assign(results.map((list) => {
       const tiers = new Map();
       for (const f of list) {
         const key = `${posixRel(target, canonPathSimple(resolve(target, String(f.file || ""))))}\0${f.ruleId}\0${lineOf(f)}`;
-        tiers.set(key, [...(tiers.get(key) || []), { rank: TIER_RANK[f.tier] ?? 9, count: f.defectCount ?? Infinity }]);
+        tiers.set(key, [...(tiers.get(key) || []), { f, rank: TIER_RANK[f.tier] ?? 9, count: f.defectCount ?? Infinity }]);
       }
       return tiers;
-    });
+    }), { active: results[0], waived: results.waived ?? [], files: results.files });
   });
+  const pairs = new Map(); // finding -> what it was at the merge base
   let had = null;
   while (!had) had = view(); // each round takes one file away
   wanted.forEach((list, i) => {
@@ -528,10 +553,27 @@ export function confirmPreExisting(changed, baseDir, lists, scan) {
       const tiers = had[i].get(`${from.path}\0${f.ruleId}\0${lineOf(f) && from.line(lineOf(f))}`) || [];
       // The least severe one that is severe enough, so that a more severe one is left for a more severe finding.
       const [best] = tiers.filter(({ rank, count }) => rank <= (TIER_RANK[f.tier] ?? 9) && count >= (f.defectCount ?? 0)).sort((a, b) => b.rank - a.rank || a.count - b.count);
-      if (best) tiers.splice(tiers.indexOf(best), 1);
+      if (best) pairs.set(f, tiers.splice(tiers.indexOf(best), 1)[0].f);
       else f.scope = "changed";
     }
   });
+  if (!isFull) return null;
+  const [findings, waived] = [[had.active, lists[0]], [had.waived, opts.waived]].map(([then, now]) => {
+    const same = now.filter((f) => !isTouched(f));
+    for (const f of same) pairs.set(f, f);
+    return [...same, ...then.filter((f) => names.has(findingRel(f, baseDir)))];
+  });
+  return {
+    findings,
+    waived,
+    pairs,
+    files: had.files,
+    isTouched,
+    // Git does not track the file, or knows only that the submodule has another commit.
+    isOfUnknownPast: (f) => (isIgnored(f) && !names.has(findingRel(f, baseDir))) || entries.submodules.some((dir) => isWithinDirCaseSafe(join(root, dir), join(target, findingRel(f, baseDir)))),
+    pathOf: (file) => changed.baseOf(file).path,
+    view: (fn) => withBaseView(root, entries, fn),
+  };
 }
 
 /** Longest span, in lines, given to one element or declaration. */

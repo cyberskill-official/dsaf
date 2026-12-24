@@ -7,6 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -22,7 +23,8 @@ import { loadWaivers } from "./ci-report.mjs";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
 import { parseArgs as parseRuntimeArgs } from "./audit-runtime.mjs";
-import { buildFindingKey, diffFindingsAgainstBaseline, writeFindingBaseline } from "./audit-diff.mjs";
+import { buildFindingKey, diffFindingsAgainstBaseline, identityOfRule, writeFindingBaseline } from "./audit-diff.mjs";
+import { aboutOf, readSource } from "./lib/finding-identity.mjs";
 import { confirmPreExisting, gitChangedLines, policyChangeFindings } from "./changed-lines.mjs";
 import { runDoctor } from "./doctor.mjs";
 import { buildDsManifest } from "./ds-manifest.mjs";
@@ -2693,6 +2695,8 @@ Respect prefers-reduced-motion, dir="rtl" RTL logical properties, and :focus-vis
     selfTestBaseView(join(scratch, "r14-view"), runAuditPipeline);
     selfTestBaselineModel(join(scratch, "r14-model"), runAuditPipeline);
     selfTestBaselineOracle(join(scratch, "r14-oracle"), runAuditPipeline);
+    const seen82 = selfTestBaselineHistories(join(scratch, "r14-histories"), runAuditPipeline);
+    for (const [what, n] of Object.entries(seen82)) assert.ok(n > 0, `R14-gate-82 control: ${what} ${JSON.stringify(seen82)}`);
     selfTestBaselineReports(join(scratch, "r14-reports"), runAuditPipeline);
     selfTestPolicyChanges(join(scratch, "r14-policy"), { renderAuditMarkdown, renderCheckSummary, runAuditPipeline });
 
@@ -4045,6 +4049,7 @@ function selfTestBaselineOracle(root, runAuditPipeline) {
   const audit = (options) => runAuditPipeline({ target: dir, config: loadConfig(dir), maxFindingsInSummary: 0, failOn: "none", failOnUnanalysed: false, ...options });
 
   let refusals = 0;
+  let lostScopes = 0;
   const seen = new Set();
   for (let round = 0; round < 40; round++) {
     const part = (path, isClean) => (isClean ? { text: familyOf(path).clean, isClean } : { text: familyOf(path).make() });
@@ -4171,9 +4176,19 @@ function selfTestBaselineOracle(root, runAuditPipeline) {
       const [had, has] = [before, JSON.parse(readFileSync(base, "utf8")).entries].map((list) => countOf(list, (x) => (x.rule ?? x.ruleId).replace("dsaf/", "")));
       for (const rule of new Set(before.filter((d) => isMode({ ...d }) || d.rule !== componentRule).map((d) => d.rule))) if (rule === "hardcoded-color" || rule === "off-grid-spacing") assert.ok((has.get(rule) ?? 0) >= had.get(rule) - (gone.get(rule) ?? 0), `prune: ${has.get(rule) ?? 0} entries of ${rule}, ${had.get(rule)} before, ${gone.get(rule) ?? 0} gone: ${what}`);
     }
+    // Without the directory of a scope, no entry of that scope is left, whatever its rule.
+    const lost = JSON.parse(readFileSync(base, "utf8")).entries.find((e) => e.scope)?.scope;
+    if (lost) {
+      rmSync(join(dir, lost), { recursive: true });
+      const res = cli("audit-diff.mjs", "prune", dir, "--finding-baseline", base);
+      assert.ok(res.status === 0 || (res.status === 3 && /Incomplete: /.test(res.stderr)), `${what} ${lost} removed: ${res.stderr}`); // 3: a file of another package is too large
+      assert.deepEqual(JSON.parse(readFileSync(base, "utf8")).entries.filter((e) => e.scope === lost), [], `${what} ${lost} removed`);
+      lostScopes++;
+    }
   }
   for (const rule of ["off-grid-spacing", "hardcoded-color", "dtcg-contrast-fail", "dtcg-unresolved-ref", "registry-schema-invalid", componentRule, "rsc-barrel-use-client", "adoption-low", "no-outline-none-naked", browserRule]) assert.ok(seen.has(rule), `R14-gate-69 control: a defect of ${rule} was added`);
   assert.ok(refusals > 0, "R14-gate-69 control: reports of another directory are refused");
+  assert.ok(lostScopes > 0, "R14-gate-69 control: a scope with entries was removed");
 }
 
 /** Finding baselines through every command and report kind, and baselines that an earlier release wrote. */
@@ -4446,12 +4461,268 @@ function selfTestBaselineReports(root, runAuditPipeline) {
 
   selfTestBaselineLeft({ root, run, project, put, color, filler, inkTokens });
   selfTestBaselineOneMore({ root, run, put, runAuditPipeline });
+  selfTestBaselineAtBase({ root, run, put, runAuditPipeline });
 
   // R14-gate-67: an entry of the legacy format whose file is gone goes when the baseline is rewritten, whatever its rule.
-  const legacy = join(root, "legacy.json");
-  writeFileSync(legacy, JSON.stringify({ schema: "dsaf-baseline/1", entries: [{ key: "gone.css::p::dsaf/no-physical-properties::m" }] }));
+  const legacy = join(place.dir, ".dsaf/legacy.json"); // it does not say which directory it is for, so it lies there
+  put(place.dir, { ".dsaf/legacy.json": JSON.stringify({ schema: "dsaf-baseline/1", entries: [{ key: "gone.css::p::dsaf/no-physical-properties::m" }] }) });
   const rewrote = run("audit-diff.mjs", "write", place.dir, "--out", legacy, "--allow-increase");
   assert.deepEqual([rewrote.status, JSON.parse(readFileSync(legacy, "utf8")).entries.map((e) => e.file)], [0, ["a.css"]], `R14-gate-67 ${rewrote.text}`);
+}
+
+/**
+ * R14-gate-82: --changed-lines with a baseline, on Git histories. The base branch and then the change make random steps, each
+ * may write the baseline again. The model counts for each kind of finding what the change added and nobody accepted; it knows
+ * nothing of how an entry finds its finding. 1: what the change added is new, but for as many as it took away. 2: nothing else
+ * is new, but what was not accepted before and the change moved. Findings of a kind are alike, so only their number counts.
+ */
+function selfTestBaselineHistories(root, runAuditPipeline, { seed = 82, rounds = 10 } = {}) {
+  const random = () => ((seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) >>> 8) / 0x800000;
+  const pick = (list) => list[Math.floor(random() * list.length)];
+  const kinds = { red: ["dsaf/hardcoded-color", "#f00100"], blue: ["dsaf/hardcoded-color", "#0010f0"], ring: ["dsaf/no-outline-none-naked", ""] };
+  const seen = { added: 0, clean: 0, moved: 0 };
+  for (let round = 0; round < rounds; round++) {
+    const dir = join(root, `history-${round}`);
+    const base = join(dir, ".dsaf/baseline.json");
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), "{}");
+    const git = (...args) => {
+      const res = spawnSync("git", ["-C", dir, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+      assert.equal(res.status, 0, res.stderr);
+    };
+    // A block: its kind, how many defects, whether one is waived, how it is laid out, and what the change and the baseline know of it.
+    let next = 0;
+    let steps = [];
+    let who = "";
+    const files = new Map();
+    const block = (kind) => ({ kind, n: 1, id: next++, waived: false, wide: false, by: who, accepted: 0 });
+    const blocks = () => [...files.values()].flat();
+    const text = ({ kind, n, id, waived, wide }) => {
+      const list = Array.from({ length: n }, (_, i) => `.x${id}-${i}${kind === "ring" ? ":focus" : ""}`).join(", ");
+      const [rule, value] = kinds[kind];
+      const body = kind === "ring" ? "outline: none;" : `color: ${value};`;
+const waiver = waived ? `/* dsaf-ignore ${rule} -- legacy partner style kept until the contract ends */\n` : "";
+      return `.k${id} { margin: 0; }\n${wide ? `${list} {\n${waiver}  ${body}\n}` : `${waiver}${list} { ${body} }`}\n`;
+    };
+    const save = () => {
+      rmSync(join(dir, "src"), { recursive: true, force: true });
+      mkdirSync(join(dir, "src"));
+      writeFileSync(join(dir, "src/keep.css"), ".keep { margin: 0; }\n");
+      for (const [name, list] of files) writeFileSync(join(dir, name), list.map(text).join(""));
+    };
+    const audit = (options) => runAuditPipeline({ target: dir, maxFindingsInSummary: 0, failOn: "none", ...options });
+    const accept = () => {
+      save();
+      mkdirSync(join(dir, ".dsaf"), { recursive: true });
+      writeFindingBaseline(audit(), base, { repoRoot: dir, allowIncrease: true });
+      for (const b of blocks()) b.accepted = b.waived ? 0 : b.n;
+    };
+    const names = ["a", "b", "c", "d"].map((n) => `src/${n}.css`);
+    const put = (b) => {
+      const name = pick(names);
+      const list = files.get(name) ?? files.set(name, []).get(name);
+      list.splice(Math.floor(random() * (list.length + 1)), 0, b);
+    };
+    const take = (b) => {
+      for (const [name, list] of files) if (list.includes(b)) list.length > 1 ? list.splice(list.indexOf(b), 1) : files.delete(name);
+      return b;
+    };
+    const any = (test = () => true) => pick(blocks().filter(test));
+    const rename = () => {
+      const [from, to] = [pick([...files.keys()]), pick(names.filter((n) => !files.has(n)))];
+      if (!from || !to) return;
+      files.set(to, files.get(from));
+      files.delete(from);
+    };
+    const tidy = { move: (b = any()) => b && put(take(b)), rename, layout: (b = any()) => b && (b.wide = !b.wide) };
+    const other = {
+      add: () => put(block(pick(Object.keys(kinds)))),
+      copy: (b = any()) => b && put(block(b.kind)),
+      fix: (b = any()) => b && take(b),
+      grow: (b = any((x) => x.kind === "ring")) => b && (b.n++, who === "change" && (b.grown = true)),
+      shrink: (b = any((x) => x.n > 1)) => b && b.n--,
+      waive: (b = any((x) => !x.waived && x.kind !== "ring")) => b && (b.waived = true),
+      unwaive: (b = any((x) => x.waived)) => b && ((b.waived = false), (b.shown = who === "change")),
+      accept: () => (accept(), who === "change" && blocks().forEach((b) => (b.own = b.waived ? 0 : b.n))),
+    };
+    const act = (actions, n) => {
+      for (let i = 0; i < n; i++) {
+        const name = pick(Object.keys(actions));
+        actions[name]();
+        steps.push(`${who}: ${name}`);
+      }
+    };
+    const commit = () => (save(), git("add", "-A"), git("commit", "-qm", "x", "--allow-empty"));
+    for (const kind of [...Object.keys(kinds), pick(Object.keys(kinds))]) put(block(kind));
+    accept();
+    git("init", "-q", "-b", "main");
+    commit();
+    who = "main";
+    act({ ...tidy, ...other }, Math.floor(random() * 4));
+    commit();
+    git("checkout", "-qb", "change");
+    who = "change";
+    const before = blocks().map((b) => ({ ...b, open: !b.waived && b.accepted < b.n }));
+    const isTidy = random() < 0.4;
+    act(isTidy ? tidy : { ...tidy, ...other, again: other.add }, 1 + Math.floor(random() * 4));
+    random() < 0.7 ? commit() : save(); // else it is not staged
+    const report = audit({ changedLines: "main", findingBaselinePath: base, failOnNew: true });
+    const diff = report.findingBaselineDiff;
+    const tree = Object.fromEntries([...files].map(([n, l]) => [n, l.map((b) => `${b.kind} x${b.id}: ${b.n} accepted ${b.accepted}${b.waived ? " waived" : ""}${b.by === "change" ? " added" : ""}`)]));
+    const what = `R14-gate-82 round ${round} ${JSON.stringify({ steps, tree, new: diff.newFindings.map((f) => [f.ruleId, f.file, f.line, f.scope]) })}`;
+    const isKind = { red: (f) => /f00100/i.test(f.message), blue: (f) => /0010f0/i.test(f.message), ring: (f) => f.ruleId === "dsaf/no-outline-none-naked" };
+    let total = 0;
+    for (const kind of Object.keys(kinds)) {
+      const found = diff.newFindings.filter((f) => f.ruleId === kinds[kind][0] && isKind[kind](f) && f.scope !== "pre-existing").length;
+      const now = blocks().filter((b) => b.kind === kind && !b.waived);
+      const added = now.filter((b) => (b.by === "change" || b.grown) && b.accepted < b.n).length;
+      // Each finding is one that was there with at least as many defects, unless that one is waived now; or it is added.
+      const open = now.filter((b) => !(b.own >= b.n));
+      const old = before.filter((b) => b.kind === kind && !blocks().some((x) => x.id === b.id && !open.includes(x))).map((b) => b.n).sort((a, b) => b - a);
+      const must = open.map((b) => b.n).sort((a, b) => b - a).filter((n) => !(old[0] >= n && old.shift())).length;
+      // One that nobody accepted, with more defects, can change places with an accepted one: then both are new.
+      // A copy that the base branch added with a waiver can have taken the entry of an accepted one below it.
+      // And one that the change adds with a waiver can be the accepted one, when the change moves that one too.
+      const known = before.filter((b) => b.kind === kind && (b.open || (b.waived && b.by === "main"))).length * (kind === "ring" ? 2 : 1) + now.filter((b) => b.shown).length + blocks().filter((b) => b.kind === kind && b.waived && b.by === "change").length;
+      assert.ok(found >= must, `${what}: ${kind}: at least ${must} added by the change, ${found} reported as new`);
+      assert.ok(found <= added + known, `${what}: ${kind}: ${found} reported as new, ${added} added by the change and ${known} not accepted before`);
+      total += found;
+      seen.added += Math.min(found, added);
+      if (isTidy) seen.moved += diff.movedCount;
+    }
+    assert.equal(diff.newOnChangedLinesCount, total, what);
+    assert.equal(report.passed, total === 0, what);
+    if (total === 0) seen.clean++;
+    rmSync(dir, { recursive: true, force: true });
+  }
+  return seen;
+}
+
+/**
+ * R14-gate-83: what became of an accepted finding on the base branch is no reason to accept one that the change adds. A row:
+ * the accepted code, the base branch since, the change, and how many new findings of the change gate; null: no commit there.
+ */
+function selfTestBaselineAtBase({ root, run, put, runAuditPipeline }) {
+  const [none, color] = [".n { margin: 0; }\n", (n) => `.${n} { color: #f00100; }\n`];
+  const waived = (n) => `/* dsaf-ignore dsaf/hardcoded-color -- legacy partner colour kept until the contract ends */\n${color(n)}`;
+  const ring = (...names) => `${names.map((n) => `.${n}:focus`).join(", ")} { outline: none; }\n`;
+  const token = (...names) => `${JSON.stringify({ g: { $type: "color", ok: { $value: "#000000" }, ...Object.fromEntries(names.map((n) => [n, { $value: "#12" }])) } }, null, 2)}\n`;
+  const central = { waivers: [{ rule: "dsaf/hardcoded-color", files: ["src/x.css"], reason: "legacy partner colour kept until the contract ends", owner: "design" }] };
+  // R14-gate-86: declarations behind a `${mixin}`, which an entry of `former` has together with it.
+  const mixed = (...names) => names.map((n) => `export const ${n} = styled.a\`\n  &:focus {\n    ${n === n.toLowerCase() ? "" : "${size}\n    "}outline: none;\n  }\n\`;\n`).join("") || "export {};\n";
+  const tsx = (x, y) => ({ "src/x.tsx": x, ...(y ? { "src/y.tsx": y } : {}) });
+  const css = (x, y, z) => ({ ...(x ? { "src/x.css": x } : {}), ...(y ? { "src/y.css": y } : {}), ...(z ? { "src/z.css": z } : {}) });
+  const rows = [
+    ["grown there", css(ring("a")), css(ring("a", "b")), css(ring("a", "b") + ring("z")), 1],
+    ["renamed and grown there", css(ring("a")), css("", ring("a", "b")), css("", ring("a", "b"), ring("z")), 1],
+    ["moved there", css(color("a") + none), css(none, color("a")), css(none + color("new"), color("a")), 1],
+    ["waived there, the copy above it", css(color("a")), css(waived("a")), css(color("new") + waived("a")), 1],
+    ["fixed there, and added again", css(color("a")), css(none), css(none + color("a")), 1],
+    ["grown by the change", css(ring("a")), null, css(ring("a", "b")), 1],
+    ["waived by the change, the copy above it", css(color("a")), null, css(color("new") + waived("a")), 1],
+    ["waived and moved by the change, and copied", css(color("a") + none), null, css(none, waived("a"), color("new")), 1],
+    ["never accepted, and moved by the change", css(none), css(color("a")), css(none, color("a")), 1],
+    ["a token, moved there", { "t/x.tokens.json": token("a"), "t/y.tokens.json": token() }, { "t/x.tokens.json": token(), "t/y.tokens.json": token("a") }, { "t/x.tokens.json": token("a"), "t/y.tokens.json": token("a") }, 1],
+    ["renamed there, moved by the change", css(color("a"), "", none), css("", color("a"), none), css("", "", none + color("a")), 0],
+    ["accepted by the change, and then copied", css(none), css(color("a")), css(color("b") + color("a")), 1, { writeFor: css(color("a")) }],
+    ["accepted by the change, renamed, and then copied", css(none), css(color("a") + none), css("", color("b") + color("a") + none), 1, { writeFor: css(color("a") + none) }],
+    ["moved by both", css(color("a") + none), css(none, color("a") + none), css(none, none, color("a")), 0],
+    ["the waiver comes off", css(color("a")), css(waived("a")), css(color("a")), 0],
+    ["grown there, and back to the accepted number", css(ring("a")), css(ring("a", "b")), css(ring("a")), 0],
+    ["renamed, and not staged", css(color("a") + none), null, css("", color("a") + none), 0, { unstaged: true }],
+    ["accepted by the change", css(color("a")), null, css(color("a") + color("b")), 0, { write: true }],
+    ["accepted again by the change, one waived there", css(color("a"), color("b")), css(waived("a"), color("b")), css(color("b"), "", waived("a")), 0, { write: true }],
+    ["one with a central waiver there", css(color("w"), color("a"), none), css(color("w"), "", color("a") + none), { ...css(color("w") + none, "", none), "src/v.css": color("a") }, 0, { central: true }],
+    ["accepted in a file that is not in Git", css(color("a")), null, css(color("a") + color("b")), 1, { write: true, outside: true }],
+    ["accepted in a file that is not tracked", css(color("a")), null, css(color("a") + color("b")), 1, { write: true, untracked: true }],
+    ["legacy format, fixed there, and added again", css(color("a")), css(none), css(none + color("a")), 1, { legacy: true }],
+    ["legacy format, renamed", css(color("a") + none), null, css("", color("a") + none), 0, { legacy: true }],
+    ["a former hash, moved there, and added again", tsx(mixed("A")), tsx(mixed(), mixed("A")), tsx(mixed("B"), mixed("A")), 1, { former: true }],
+    ["a former hash, the copy above it", tsx(mixed("A")), null, tsx(mixed("B", "A")), 1, { former: true }],
+    ["a former hash, a copy without the mixin above it", tsx(mixed("A")), null, tsx(mixed("b", "A")), 1, { former: true }],
+    ["a former hash, moved by the change", tsx(mixed("A")), null, tsx(mixed(), mixed("A")), 0, { former: true }],
+    ["a former hash, moved by the change, and copied", tsx(mixed("A")), null, tsx(mixed(), mixed("A", "B")), 1, { former: true }],
+    ["a former hash, written again by the change, and then copied", tsx(mixed("A")), null, tsx(mixed("B", "A")), 1, { former: true, writeFor: tsx(mixed("A")) }],
+    ["a former hash, moved by the change, and another one fixed", tsx(mixed("A")), tsx(mixed("b", "A")), tsx(mixed(), mixed("A")), 0, { former: true }],
+  ];
+  for (const [i, [name, before, there, after, expected, how = {}]] of rows.entries()) {
+    const dir = join(root, `at-base-${i}`);
+    const base = how.outside ? join(root, `at-base-${i}.json`) : join(dir, ".dsaf/baseline.json");
+    const git = (...args) => {
+      const res = spawnSync("git", ["-C", dir, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+      assert.equal(res.status, 0, res.stderr);
+    };
+    const fill = (files) => {
+      for (const d of ["src", "t"]) rmSync(join(dir, d), { recursive: true, force: true });
+      if (how.central) put(dir, { ".dsaf/waivers.json": JSON.stringify(central) });
+      put(dir, { "package.json": "{}", "src/keep.css": ".keep { margin: 0; }\n", ...files });
+    };
+    const commit = () => (git("add", "-A", ...(how.untracked ? ["src"] : [])), git("commit", "-qm", "x", "--allow-empty"));
+    const audit = (options) => runAuditPipeline({ target: dir, waivers: loadWaivers(dir), ...options });
+    const write = () => (mkdirSync(dirname(base), { recursive: true }), writeFindingBaseline(audit({ maxFindingsInSummary: 0 }), base, { repoRoot: dir, rootDir: root, allowIncrease: true }));
+    fill(before);
+    if (how.legacy) put(dir, { ".dsaf/baseline.json": JSON.stringify({ schema: "dsaf-baseline/1", entries: audit().ciFindings.map((f) => ({ key: buildFindingKey(f, dir) })) }) });
+    else write();
+    if (how.former) {
+      const hash = (text) => `s:${createHash("sha256").update(text).digest("hex").slice(0, 16)}`;
+      const formerOf = new Map(audit().ciFindings.map((f) => aboutOf(readSource(readFileSync(join(dir, f.file), "utf8"), f.file), f, identityOfRule(f.ruleId))).filter((about) => about?.former).map((about) => [hash(about.text), hash(about.former)]));
+      const doc = JSON.parse(readFileSync(base, "utf8"));
+      doc.entries = doc.entries.map((e) => ({ ...e, snippetHash: formerOf.get(e.snippetHash) ?? e.snippetHash }));
+      assert.equal(doc.entries.filter((e) => [...formerOf.values()].includes(e.snippetHash)).length, 1, `R14-gate-86 ${name}: the entry has the former hash`);
+      writeFileSync(base, JSON.stringify(doc));
+    }
+    git("init", "-q", "-b", "main");
+    commit();
+    if (there) fill(there), commit();
+    git("checkout", "-qb", "change");
+    if (how.writeFor) fill(how.writeFor), write();
+    fill(after);
+    if (how.write) write();
+    if (!how.unstaged) commit();
+    for (const scope of i < 4 ? ["", "src"] : [""]) {
+      const { findingBaselineDiff: diff, passed } = audit({ ...(scope ? { scope } : {}), findingBaselinePath: base, changedLines: "main", scopeNew: true, failOnNew: true, failOn: "none" });
+      assert.deepEqual([diff.newOnChangedLinesCount, passed], [expected, expected === 0], `R14-gate-83 ${name}${scope && ` --scope ${scope}`}: ${JSON.stringify(diff.newFindings.map((f) => [f.file, f.line, f.scope]))}`);
+    }
+    if (how.former) assert.equal(audit({ findingBaselinePath: base, failOn: "none" }).findingBaselineDiff.newCount, expected, `R14-gate-86 ${name}, without --changed-lines`);
+  }
+
+  // R14-gate-84: a package has files of the same names as the directory above. `write` records which one a baseline is for; one
+  // of an earlier release has to lie in its package, or to have more files that only the package has.
+  const dir = join(root, "same-file");
+  put(dir, { "package.json": "{}", "src/index.css": color("a"), "packages/a/src/index.css": color("b"), "packages/b/src/index.css": color("c") });
+  assert.equal(spawnSync("git", ["init", "-q", dir]).status, 0);
+  const [ofRoot, ofA] = [join(dir, ".dsaf/baseline.json"), join(dir, ".dsaf/a.json")];
+  const packageA = join(dir, "packages/a");
+  assert.equal(run("audit-diff.mjs", "write", dir, "--scope", "src", "--out", ofRoot).status, 0);
+  assert.equal(run("audit-diff.mjs", "write", packageA, "--out", ofA).status, 0);
+  assert.deepEqual([ofRoot, ofA].map((f) => JSON.parse(readFileSync(f, "utf8")).root), [".", "packages/a"], "R14-gate-84: the directory is recorded");
+  const older = (file, to) => {
+    const { root: _, ...doc } = JSON.parse(readFileSync(file, "utf8"));
+    put(dir, { [to]: JSON.stringify(doc) });
+    return join(dir, to);
+  };
+  const gate = (target, file) => {
+    const res = run("audit-pipeline.mjs", target, "--finding-baseline", file, "--scope-new", "--fail-on-new", "--fail-on", "none");
+    return [res.status, /The baseline is not for[^\n]*/.exec(res.text)?.[0] ?? ""];
+  };
+  for (const [name, target, file, status, why = /^$/] of [
+    ["the root's, for a package", packageA, ofRoot, 2, /directory packages\/a: it was written for the root of the repository\. Run the audit there with '--scope packages\/a'/],
+    ["the package's, for itself", packageA, ofA, 0],
+    ["the package's, for another one", join(dir, "packages/b"), ofA, 2, /directory packages\/b: it was written for the directory packages\/a/],
+    ["the package's, for the root", dir, ofA, 2, /the root of the repository: it was written for the directory packages\/a/],
+    ["the root's, of an earlier release", packageA, older(ofRoot, ".dsaf/old.json"), 2, /does not say so, and its entries fit the directory above as well/],
+    ["the package's, of an earlier release, in the package", packageA, older(ofA, "packages/a/.dsaf/baseline.json"), 0],
+  ]) {
+    const [got, text] = gate(target, file);
+    assert.equal(got, status, `R14-gate-84 ${name}: ${text}`);
+    assert.match(text, why, `R14-gate-84 ${name}`);
+  }
+  for (const command of ["prune", "write"]) {
+    const res = run("audit-diff.mjs", command, packageA, command === "prune" ? "--finding-baseline" : "--out", ofRoot);
+    assert.equal(res.status, 2, `R14-gate-84 ${command}: ${res.text}`);
+  }
+  renameSync(packageA, join(dir, "packages/z"));
+  assert.equal(gate(join(dir, "packages/z"), join(dir, "packages/z/.dsaf/baseline.json"))[0], 0, "R14-gate-84: a renamed package with its baseline");
 }
 
 /** R14-gate-80: one more thing goes bad inside a finding that the baseline accepted. */
@@ -4550,6 +4821,7 @@ function selfTestBaselineOneMore({ root, run, put, runAuditPipeline }) {
   assert.deepEqual({ ...compare("no-outline-none-naked"), notice: "" }, { added: 0, resolved: 0, notice: "" }, "R14-gate-80: another order");
   fill(css(one.replace(".x:focus", ".x:focus, .y:focus") + two));
   assert.equal(compare("no-outline-none-naked").added, 1, "R14-gate-80: another order, and one more");
+  assert.match(run("audit-pipeline.mjs", dir, "--finding-baseline", base, "--compact").text, /^Baseline: dsaf\/no-outline-none-naked at a\.css:\d+ counts as new: it is one finding for 2 defects/m, "R14-gate-85: the text output has the reason");
 
   // Every report has the number, from a worker and from the cache too.
   fill({ ...css(outline), "b.css": one, "c.css": "/* dsaf-ignore dsaf/disabled-cursor -- the pointer is on purpose here */\n.btn:disabled { cursor: pointer; }\n" });
@@ -4629,7 +4901,8 @@ function selfTestBaselineLeft({ root, run, project, put, color, filler, inkToken
   const siteGate = (target, file, ...args) => run("audit-pipeline.mjs", target, "--finding-baseline", file, "--scope-new", "--fail-on-new", "--fail-on", "none", "--json", ...args);
   assert.equal(run("audit-diff.mjs", "write", site, "--out", ownBase).status, 0, "R14-gate-77 control");
   const movedBase = join(root, "site-baseline.json");
-  writeFileSync(movedBase, readFileSync(ownBase));
+  const { root: recorded, ...unrecorded } = JSON.parse(readFileSync(ownBase, "utf8")); // as earlier releases wrote it
+  writeFileSync(movedBase, JSON.stringify(unrecorded));
   renameSync(join(site, "src/index.css"), join(site, "src/main.css"));
   assert.deepEqual([siteGate(site, ownBase).status, siteGate(site, ownBase).json.findingBaselineDiff.movedCount], [0, 1], "R14-gate-77: one renamed");
   rmSync(join(site, "src/b.css"));
@@ -4637,11 +4910,15 @@ function selfTestBaselineLeft({ root, run, project, put, color, filler, inkToken
   const stopped = siteGate(site, movedBase);
   assert.equal(stopped.status, 2, "R14-gate-77: kept elsewhere, and every entry fits the directory above");
   assert.match(stopped.text, /'dsaf audit \. --scope site'.*keep it there, as site\/\.dsaf\/baseline\.json/, "R14-gate-77: two ways out");
+  writeFileSync(movedBase, JSON.stringify({ ...unrecorded, root: recorded }));
+  assert.equal(siteGate(site, movedBase).status, 0, "R14-gate-77: kept elsewhere, and the baseline says that it is for the package");
   for (const command of [["prune", site, "--finding-baseline", ownBase], ["write", site, "--out", ownBase]]) {
     const res = run("audit-diff.mjs", ...command);
     assert.deepEqual([res.status, JSON.parse(readFileSync(ownBase, "utf8")).entries.map((e) => e.file)], [0, ["src/main.css"]], `R14-gate-77: ${command[0]}: ${res.text}`);
   }
-  assert.equal(run("audit-diff.mjs", "write", outer, "--out", movedBase, "--allow-increase").status, 0);
+  assert.equal(run("audit-diff.mjs", "write", outer, "--out", movedBase, "--allow-increase").status, 2, "R14-gate-77: not over the baseline of the package");
+  rmSync(movedBase);
+  assert.equal(run("audit-diff.mjs", "write", outer, "--out", movedBase).status, 0);
   const most = join(root, "most-fit.json");
   put(site, { "src/index.css": color, "src/p.css": color, "src/q.css": color });
   assert.equal(run("audit-diff.mjs", "write", site, "--out", most).status, 0);

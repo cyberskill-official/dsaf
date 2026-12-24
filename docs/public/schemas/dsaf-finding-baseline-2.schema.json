@@ -44,6 +44,10 @@
     "generated": {
       "type": "string"
     },
+    "root": {
+      "type": "string",
+      "description": "Optional. The directory that the baseline is for, from the root of the Git repository (`.` for the root itself). A run of another directory with this baseline stops with exit code 2. Absent outside a Git repository and in baselines of earlier releases."
+    },
     "totalEntries": {
       "type": "number"
     },
@@ -115,7 +119,7 @@
           },
           "scope": {
             "type": "string",
-            "description": "Optional. The directory of the run with `--scope` that found it, for a finding about tokens, components or packages that a run of the whole project may not have. Only a run with the same scope can call the entry resolved, or any run once that directory no longer exists."
+            "description": "Optional. The directory of the run with `--scope` that found it, for a finding about tokens, components or packages that a run of the whole project may not have. Only a run with the same scope can call the entry resolved, or, once that directory no longer exists, any run (for a finding of source code or of a token: a run of the whole project)."
           },
           "preciseHash": {
             "type": "string",
