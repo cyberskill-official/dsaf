@@ -196,8 +196,8 @@ export function selectorBranches(list) {
 
 /**
  * The key, in a finding about a selector list, of `{ size, get }`: `get()` gives the selectors that have the defect, `.a:focus` alone
- * when `.b:focus` has a ring, and judges `size` selectors for that. The pre-edit gate asks for them, and a report for their number
- * (countBadBranches). A symbol, so it goes with a copy of the finding and no report prints it.
+ * when `.b:focus` has a ring, and judges `size` selectors for that. Each is `{ selector, at, of }`: number `at` of the `of` in the
+ * list. The pre-edit gate asks for them, and a report for their number (countBadBranches). A symbol, so it goes with a copy of the finding and no report prints it.
  */
 export const BAD_BRANCHES = Symbol("dsaf.badBranches");
 const MAX_JUDGED_BRANCHES = 64;
@@ -213,9 +213,11 @@ export function badBranches(list, isBad) {
   // Not judged one by one.
   if (size === 0 || size > MAX_JUDGED_BRANCHES || list.includes(".dsaf-nested-parent-")) return isBad(list) ? {} : null;
   if (!branches.some(isBad)) return null;
+  let n = 0;
+  const places = all.map((inner) => inner.map((selector) => ({ selector, at: n++, of: size })));
   const get = () =>
-    all.filter((_, i) => branches.length === 1 || isBad(branches[i])).flatMap((inner) => {
-      const bad = inner.length > 1 ? inner.filter(isBad) : inner;
+    places.filter((_, i) => branches.length === 1 || isBad(branches[i])).flatMap((inner) => {
+      const bad = inner.length > 1 ? inner.filter((one) => isBad(one.selector)) : inner;
       return bad.length > 0 ? bad : inner;
     });
   return { [BAD_BRANCHES]: { size: size > 1 ? size : 0, get } };
@@ -224,8 +226,14 @@ export function badBranches(list, isBad) {
 /** Keeps the selectors of a finding that is dropped because `kept` is at the same place. Not judged in one of them: not judged. */
 export function keepBadBranches(kept, dropped) {
   const [a, b] = [kept[BAD_BRANCHES], dropped[BAD_BRANCHES]];
-  if (a && b) kept[BAD_BRANCHES] = { size: Math.max(a.size, b.size), get: () => [...new Set([...a.get(), ...b.get()])] };
-  else delete kept[BAD_BRANCHES];
+  if (a && b) {
+    // By its text, for the two can stand in different lists, one for each branch of a condition.
+    const get = () => {
+      const all = a.get();
+      return [...all, ...b.get().filter((y) => !all.some((x) => x.selector === y.selector))];
+    };
+    kept[BAD_BRANCHES] = { size: Math.max(a.size, b.size), get };
+  } else delete kept[BAD_BRANCHES];
 }
 
 const MAX_COUNTED_BRANCHES = 1000; // in one file; each takes up to a millisecond in a large one

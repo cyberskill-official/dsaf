@@ -33511,9 +33511,9 @@ function main() {
     }
     try {
       const res = installAgentHook({ agent: flags.agent, dir: flags.dir, local: flags.local, gate: flags.gateExplicit ? flags.gate : undefined, trackLatest: flags.trackLatest });
-      for (const command of res.stuck ?? []) console.error(`DSAF_HOOK_NOTE: ${stuckHookNote(res.file, command)}`);
+      for (const command of res.stuck ?? []) console.error(`DSAF_HOOK_NOTE: ${escCtl(stuckHookNote(res.file, command))}`);
       if (res.agent === "codex") console.error(`DSAF_HOOK_NOTE: ${CODEX_TRUST_NOTE}`);
-      console.log(`DSAF_HOOK_INSTALLED: agent=${res.agent} gate=${res.gate || "post-edit"} file=${res.file} command=${res.command}`);
+      console.log(`DSAF_HOOK_INSTALLED: agent=${res.agent} gate=${res.gate || "post-edit"} file=${escCtl(res.file)} command=${escCtl(res.command)}`);
       return exitAfterStdoutFlush(0);
     } catch (err) {
       console.error(`ERROR: ${safeErr(err)}`);

@@ -311,6 +311,22 @@ export async function runMcpSelfTest({
         assert.throws(() => installMcpConfig({ agent: "codex", scope: "project", cwd: cxProj }), /Refusing to edit[\s\S]*\[mcp_servers\.dsaf\]\ncommand = "npx"/, text);
         assert.equal(readFileSync(projToml, "utf8"), text, `refused file must be left as it was: ${text}`);
       }
+      // R14-agent-70: the table to add by hand can be copied, and nothing from the file or its path starts a line or reaches the terminal.
+      const askTable = (script, more, cwd = cxProj) => spawnSync(process.execPath, [fileURLToPath(new URL(script, import.meta.url)), ...more], { cwd, encoding: "utf8", env: { ...process.env, DSAF_OFFLINE: "1" } });
+      const oddProj = join(cxProj, process.platform === "win32" ? "odd" : "odd\u001b[2J");
+      mkdirSync(join(oddProj, ".codex"), { recursive: true });
+      writeFileSync(join(oddProj, ".codex/config.toml"), 'mcp_servers = {}\n');
+      for (const [script, ...more] of [["./mcp-server.mjs", "install", "--agent", "codex", "--scope", "project"], ["./setup.mjs", "--agent", "codex", "--scope", "project", "--no-skill"]]) {
+        const { status, stderr } = askTable(script, more, oddProj);
+        assert.equal(status, 2, stderr);
+        assert.match(stderr, /^ERROR: Refusing to edit .*then re-run:$/m, `R14-agent-70: ${script}`);
+        assert.doesNotMatch(stderr, /\u001b|\\x0a/, `R14-agent-70: ${script}`);
+        const added = stderr.slice(stderr.indexOf("\n[mcp_servers.dsaf]\n") + 1);
+        assert.equal(upsertMcpServerEntry(added, { command: "npx", args: JSON.parse(/^args = (.*)$/m.exec(added)[1]) }, "dsaf").changed, false, `R14-agent-70: ${script}: ${added}`);
+        assert.doesNotMatch(askTable(script, [...more.filter((arg) => arg === "install"), "--agent", "--scope"]).stderr, /\\x0a/, `R14-agent-70: ${script}: a flag without a value`);
+      }
+      const { error } = JSON.parse(askTable("./mcp-server.mjs", ["install", "--agent", "codex", "--scope", "project", "--json"], oddProj).stdout);
+      assert.match(error.message, /then re-run:\n\[mcp_servers\.dsaf\]\ncommand = /, "R14-agent-70: --json");
       // [mcp_servers] as a plain table with other servers is fine: the new table goes after it.
       writeFileSync(projToml, '[mcp_servers]\n\n[mcp_servers.github]\ncommand = "gh"\n');
       installMcpConfig({ agent: "codex", scope: "project", cwd: cxProj });

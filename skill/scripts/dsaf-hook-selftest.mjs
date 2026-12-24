@@ -520,6 +520,12 @@ export function runSelfTest({
       assert.equal(readFileSync(file, "utf8"), again, `a second install changes nothing: ${command}`);
       return { after, stuck: res.stuck };
     };
+    // R14-agent-70: a command of the user is printed with its control characters escaped.
+    if (process.platform !== "win32") {
+      writeFileSync(file, JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: `node ${gone}/dsaf-hook.mjs stdin; echo "\u001b[2J\n::error::x"` }] }] } }));
+      const { stderr } = spawnSync(process.execPath, [here, "install", "--agent", "claude", "--dir", dir], { encoding: "utf8", env: { ...process.env, DSAF_OFFLINE: "1" } });
+      assert.match(stderr, /^DSAF_HOOK_NOTE: .*\\x1b\[2J\\x0a::error::x/m, "R14-agent-70");
+    }
     const bin = join(scratch, "r14-stub-bin");
     mkdirSync(bin, { recursive: true });
     for (const name of ["npx", "node", "bunx", "pnpm", "deno", "dsaf"]) writeFileSync(join(bin, name), `#!/bin/sh\nprintf '<%s>' "${name}" "$@"\n`, { mode: 0o755 });
@@ -1153,6 +1159,27 @@ export function runSelfTest({
         ["one in a selector changes", S(styled(["A", "button", `\${Icon}:focus ${none}`])), S(styled(["A", "button", `\${Label}:focus ${none}`])), true],
         ["one of a list with them is written out", S(styled(["A", "button", `\${Icon}:focus, \${Label}:focus ${none}`])), S(styled(["A", "button", `\${Icon}:focus ${none}\n  \${Label}:focus ${none}`])), false],
         ["one of a list with them gets a focus style", S(styled(["A", "button", `\${Icon}:focus, .b:focus ${none}`])), S(styled(["A", "button", `\${Icon}:focus, .b:focus ${none}\n  .b:focus-visible ${ring}`])), false],
+        // R14-agent-69: a selector with a component in it is the one at its place in the list, not the one that looks like it.
+        ...[
+          ["a ring goes from one with a component", `&:focus, \${Icon}:focus ${none}\n  \${Icon}:focus ${ring}`, `&:focus, \${Icon}:focus ${none}`, true],
+          ["a ring goes from the element beside one", `&:focus, \${Icon}:focus ${none}\n  &:focus ${ring}`, `&:focus, \${Icon}:focus ${none}`, true],
+          ["a ring goes from one of three that look alike", `&.x:focus, & .x:focus, \${Icon}.q:focus ${none}\n  &.x:focus ${ring}`, `&.x:focus, & .x:focus, \${Icon}.q:focus ${none}`, true],
+          ["the element and a component are written out", `&:focus, \${Icon}:focus ${none}`, `&:focus ${none}\n  \${Icon}:focus ${none}`, false],
+          ["the element and a component become one rule", `&:focus ${none}\n  \${Icon}:focus ${none}`, `&:focus, \${Icon}:focus ${none}`, false],
+          ["the component leaves the list", `&:focus, \${Icon}:focus ${none}`, `&:focus ${none}`, false],
+          ["a component below a state is written out", `&:focus, &:focus \${Icon} ${none}`, `&:focus ${none}\n  &:focus \${Icon} ${none}`, false],
+          ["a rule in one is written out", `\${Icon} { &:focus ${none} }`, `\${Icon}:focus ${none}`, false],
+          ["lists in lists are written out", `\${Icon}, &:hover { &:focus, .x:focus ${none} }`, `\${Icon}:focus, \${Icon} .x:focus, &:hover:focus, &:hover .x:focus ${none}`, false],
+          ["a component at the end of a list is written out", `.b, \${Icon} ${none}`, `.b ${none}\n  \${Icon} ${none}`, false],
+          ["a ring goes from one of a list with a component at its end", `&:focus, .b:focus, \${Icon} ${none}\n  &:focus ${ring}`, `&:focus, .b:focus, \${Icon} ${none}`, true],
+          ["a component comes to the end of a list", `.b ${none}`, `.b, \${Icon} ${none}`, true],
+          ["a third component comes", `\${A}, \${B} ${none}`, `\${A}, \${B}, \${C} ${none}`, true],
+          ["two components change places", `\${A}:focus, \${B}:hover ${none}`, `\${B}:focus, \${A}:hover ${none}`, true],
+          [":is() with a component at the end is written out", `:is(.b, \${Icon}):focus ${none}`, `.b:focus, \${Icon}:focus ${none}`, false],
+          ["a comma in one", `\${({ a, b }) => a}:focus, .b:focus ${none}`, `.b:focus ${none}\n  \${({a, b}) => a}:focus ${none}`, false],
+          ["an && in one", `.b { \${(p) => p.a && X}:focus ${none} }`, `.b \${(p) => p.a && X}:focus ${none}`, false],
+          ["a list in a css`` is written out", `&:hover { \${(p) => p.x && css\`&:focus, \${Icon}:focus ${none}\`} }`, `&:hover { \${(p) => p.x && css\`&:focus ${none} \${Icon}:focus ${none}\`} }`, false],
+        ].map(([name, a, b, isDenied]) => [name, S(styled(["A", "button", a])), S(styled(["A", "button", b])), isDenied]),
         ["one in an at-rule changes", S(styled(["A", "button", `\${mq.md} { &:focus ${none} }`])), S(styled(["A", "button", `\${mq.lg} { &:focus ${none} }`])), true],
       ],
       "class strings": [
@@ -1263,6 +1290,12 @@ export function runSelfTest({
     const word = () => `${pick(["go", "save", "send", "open"])}${id++}`;
     const gap = () => pick([" ", "\n      "]);
     const Q = () => pick(["'", '"']);
+    const component = () => pick([() => `& \${${word()}}:focus`, () => `&:hover \${${word()}}:focus`, () => `& \${${word()}} .${word()}:focus`, () => `& \${${word()}}\${${word()}}:focus`, () => `& .${word()} > \${${word()}}:focus`, () => `\${${word()}} &:focus`])();
+    // The scan does not know one component from another, so a ring of one is a ring of all: `bare` is what it sees. A selector that ends
+    // with a component is one for any element, and a stronger rule beside it hides its ring: it has one only where there is none.
+    const bare = (one) => one.replace(/\$\{\w+\}/g, "").trim();
+    const isForAny = (one) => /\}:focus$/.test(one);
+    const ringsOf = (x) => x.rings.filter((ring) => !isForAny(ring) || x.list.every((one) => [bare(ring), "&:focus"].includes(bare(one))));
     // For each kind of file: `make` an item, `change` it, and `print` it; `forms`: those of its defect.
     const models = {
       "R.tsx": {
@@ -1313,17 +1346,29 @@ export function runSelfTest({
         file: (parts) => (name === "R.vue" ? vue(`${parts.join("\n")}\n`, 'scoped lang="scss"') : `${parts.join("\n")}\n`),
       }])),
       "R2.tsx": {
-        make: () => ({ name: word(), list: ["&:focus", ...pick([[], [`& .${word()}:focus`], [`> .${word()}:focus`]])], isObject: random(2) === 1, rings: [] }),
-        change: (x) => pick([() => (x.name = word()), () => x.list.push(`& .${word()}:focus`)])(),
+        make: () => {
+          const isObject = random(2) === 1;
+          const list = ["&:focus", ...pick([[], [`& .${word()}:focus`], [`> .${word()}:focus`], ...(isObject ? [] : [[component()], [component(), component()]])])];
+          return { name: word(), list: list.slice(list.length > 1 && !isObject ? random(2) : 0), isObject, rings: [] };
+        },
+        change: (x) => pick([() => (x.name = word()), () => x.list.push(`& .${word()}:focus`), () => x.list.push(x.isObject ? `& .${word()}:focus` : component())])(),
         cover: (x) => { const one = pick(x.list); x.rings = x.rings.includes(one) ? x.rings.filter((y) => y !== one) : [...x.rings, one]; },
-        print: ({ name, list, isObject, rings, bad: isBad }) => {
+        print: (x) => {
+          const { name, list, isObject, bad: isBad } = x;
+          const rings = ringsOf(x);
           const heads = random(3) === 0 ? list.map((one) => [one]) : [list];
           const mixin = () => pick(["", "", `\n  \${${word()}}\n  `, `\n  \${(p) => p.x && css\`gap: ${id++}px;\`}\n  `, `\n  \${${word()}} \${${word()}}\n  `]);
-          if (!isObject) return `${pick(["", "export "])}const ${name} = styled.button\`${gap()}padding: 0;${heads.map((some) => `${mixin() || gap()}${some.join(pick([", ", ",\n"]))} {${gap()}${isBad ? "outline: none" : "color: inherit"};${gap()}}`).join("")}${rings.map((one) => `${gap()}${one}-visible ${ring}`).join("")}\n\`;`;
+          const rule = (some) => {
+            const body = `{${gap()}${isBad ? "outline: none" : "color: inherit"};${gap()}}`;
+            const isNested = !(rings.length > 0 && some.some(isForAny)) && random(3) === 0; // `.a { &:focus {} }`; the scan takes `${A} { &:focus {} }` for the element
+            const text = some.map((one) => (isNested ? one.slice(0, -":focus".length) : one)).map((one) => (one.startsWith("& ") ? one.slice(random(2) * 2) : one)).join(pick([", ", ",\n"]));
+            return isNested ? `${text} {${gap()}&:focus ${body}${gap()}}` : `${text} ${body}`;
+          };
+          if (!isObject) return `${pick(["", "export "])}const ${name} = styled.button\`${gap()}padding: 0;${heads.map((some) => `${mixin() || gap()}${rule(some)}`).join("")}${rings.map((one) => `${gap()}${one}-visible ${ring}`).join("")}\n\`;`;
           const q = Q();
           return `${pick(["", "export "])}const ${name} = css({${gap()}padding: 0,${heads.map((some) => `${gap()}${q}${some.join(", ")}${q}: {${gap()}${isBad ? `outline: ${q}none${q}` : `color: ${q}inherit${q}`}${pick([",", ""])}${gap()}}`).concat(rings.map((one) => `${gap()}${q}${one}-visible${q}: { outline: ${q}2px solid red${q} }`)).join(",")}${pick([",", ""])}${gap()}});`;
         },
-        forms: (x) => x.list.filter((one) => !x.rings.includes(one)).map((one) => [x.name, one]),
+        forms: (x) => x.list.filter((one) => !ringsOf(x).some((other) => bare(other) === bare(one))).map((one) => [x.name, one]),
         clean: () => pick([`const ${word()} = 1;`, `// ${word()}`, `/* ${word()} */`, `const ${word()} = css\`gap: ${id++}px;\`;`]),
         file: (parts) => `${parts.join("\n")}\n`,
       },
@@ -1477,11 +1522,14 @@ export function runSelfTest({
     assert.ok(performance.now() - started < budgetMs(2000), `R14-agent-50: ${performance.now() - started} ms`);
     // R14-agent-51: past 1000 selectors in lists nobody judges them one by one.
     let judged = 0;
-    const inLists = (n) => ({ ...first, findings: first.findings.slice(0, n).map((f) => ({ ...f, [BAD_BRANCHES]: { size: 2, get: () => [`.${judged++}`] } })) });
+    const inLists = (n) => ({ ...first, findings: first.findings.slice(0, n).map((f) => ({ ...f, [BAD_BRANCHES]: { size: 2, get: () => [{ selector: `.${judged++}`, at: 0, of: 1 }] } })) });
     addedFindings([inLists(251)], [inLists(251)]);
     assert.equal(judged, 0, "R14-agent-51");
     addedFindings([inLists(250)], [inLists(250)]);
     assert.equal(judged, 500, "R14-agent-51");
+    // R14-agent-71: places in another list than the one in the source are no answer. Then each selector counts.
+    const inOther = (name) => ({ ...first, origin: "O.tsx", text: `const A = styled.a\`\n  \${${name}}:focus { outline: none; }\n\`;\n`, findings: [{ ruleId: "dsaf/no-outline-none-naked", tier: "floor", line: 2, column: 20, message: "", [BAD_BRANCHES]: { size: 9, get: () => [{ selector: ".x:focus", at: 5, of: 9 }] } }] });
+    assert.deepEqual(["Icon", "Label"].map((name) => addedFindings([inOther(name)], [inOther("Icon")]).size), [0, 1], "R14-agent-71");
   });
 
   section("r14-agent-38", () => {

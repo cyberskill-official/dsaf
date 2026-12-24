@@ -3569,11 +3569,14 @@ export function installMcpConfig(opts = {}) {
         edit = upsertMcpServerEntry(existingRaw ?? "", entry, "dsaf");
       } catch (err) {
         if (!(err instanceof CodexTomlError)) throw err;
-        throw new Error(
+        const lines = [
           `Refusing to edit ${t.path}: ${err.message}. DSAF only rewrites a [mcp_servers.dsaf] table. ` +
-            `Remove the existing dsaf entry (or rewrite it as a [mcp_servers.dsaf] table), or add this by hand, then re-run:\n` +
-            `[mcp_servers.dsaf]\ncommand = ${tomlString(entry.command)}\nargs = ${tomlStringArray(entry.args)}`
-        );
+            "Remove the existing dsaf entry (or rewrite it as a [mcp_servers.dsaf] table), or add this by hand, then re-run:",
+          "[mcp_servers.dsaf]",
+          `command = ${tomlString(entry.command)}`,
+          `args = ${tomlStringArray(entry.args)}`,
+        ];
+        throw Object.assign(new Error(lines.join("\n")), { lines });
       }
       return { t, bytes, text: edit.changed ? (bytes ? utf8Bom(bytes) : "") + edit.text : null };
     }
@@ -3969,7 +3972,7 @@ if (isEntrypoint) {
           : err instanceof TypeError || err instanceof RangeError || err instanceof ReferenceError
           ? 3
           : 2;
-      emitErrorJsonAndExit(code, msg, argv);
+      emitErrorJsonAndExit(code, msg, argv, { isMultiLine: Array.isArray(err?.lines) });
     }
   })();
 }

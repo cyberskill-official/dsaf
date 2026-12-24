@@ -235,8 +235,8 @@ export function wantsJsonError(argv = []) {
   return false;
 }
 
-export function emitErrorJsonAndExit(code, message, argv = []) {
-  const cleanMsg = String(message ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim() || "unknown error";
+export function emitErrorJsonAndExit(code, message, argv = [], { isMultiLine = false } = {}) {
+  const cleanMsg = String(message ?? "").replace(isMultiLine ? /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g : /[\u0000-\u001f\u007f-\u009f]/g, " ").trim() || "unknown error";
   console.error(`ERROR: ${cleanMsg}`);
   if (wantsJsonError(argv)) {
     const payload = {

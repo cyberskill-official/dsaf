@@ -18,7 +18,7 @@
  * ponytail: two elements with the same text, one bad and one clean only by what is around them, count as one that moved. Add the
  * parents to the form if that ever hides a defect.
  */
-import { BAD_BRANCHES, selectorBranches } from "./css-core.mjs";
+import { BAD_BRANCHES, selectorBranches, splitTopLevelCommas } from "./css-core.mjs";
 import { aboutOf, elementsOf, identityKindOf, normalizeUnit, readSource, unitsByText, unitsIn } from "./finding-identity.mjs";
 
 const TIER_RANK = { finish: 1, reflex: 2, floor: 3 };
@@ -45,26 +45,65 @@ function contentAt(src, start) {
 
 /** One spelling for a selector, where white space can be a combinator. */
 const spelled = (selector) => selector.replace(/["']/g, "").replace(/:where\(([^(),]*)\)/gi, "$1").replace(/\s+/g, " ").replace(/ ?([>+~,]) ?/g, "$1").replace(/([([]) | (?=[)\]])/g, "$1").trim();
-const branchesOf = (list) => selectorBranches(list).map(spelled);
-/** The selectors of nested rules, written out as in a flat stylesheet. */
-function flatSelectors(levels) {
-  let all = [""];
-  for (const level of levels) {
-    const [, at, list] = /^\s*(@at-root|@nest)?([^]*)$/i.exec(level);
-    const parts = branchesOf(list);
-    const under = (up, x) => (x.includes("&") ? x.replaceAll("&", up) : at?.toLowerCase() === "@at-root" ? x : spelled(`${up} ${x}`));
-    all = all.length * parts.length > MAX_BRANCHES ? all.map((up) => under(up, spelled(list))) : all.flatMap((up) => parts.map((x) => under(up, x)));
-  }
-  return all;
-}
+/**
+ * A `${...}` in a selector is one word, with what is in it: `[(,` there is no part of the selector. The scan has spaces in its place,
+ * so `withoutHoles` is what the scan saw.
+ */
+const HOLE_RE = /\uf8fe[^\uf8ff]*\uf8ff/g;
+const asWord = (hole) => `\uf8fe${normalizeUnit(hole).replace(/[^\w$]/g, (c) => (c < "\x80" ? String.fromCharCode(0xe000 + c.charCodeAt(0)) : c))}\uf8ff`;
+const withoutHoles = (selector) => selector.replace(HOLE_RE, " ");
+const ROOT = ".dsaf-styled-root"; // what the scan calls the element of a styled template
 
 /** The heads of the blocks around a place, and those of them that are selectors. */
 function headsAt(src, at) {
-  const around = unitsIn(src.blocks, at, at + 1).map(({ start, open }) => src.clean.slice(start, open));
+  const around = unitsIn(src.blocks, at, at + 1).map(({ start, open }) => {
+    let head = "";
+    let from = start;
+    for (let i = src.clean.indexOf("${", start); i !== -1 && i < open; i = src.clean.indexOf("${", Math.max(from, i + 1))) {
+      const end = src.holes.get(i);
+      if (end === undefined || end > open) continue;
+      head += src.clean.slice(from, i) + asWord(src.clean.slice(i, end));
+      from = end;
+    }
+    return head + src.clean.slice(from, open);
+  });
   return [around, around.filter((head) => !/^\s*@(?!at-root\s+[^\s(]|nest\b)/i.test(head))];
 }
 
-const withoutHoles = (selector) => selector.replace(/\$\{(?:[^{}]|\{[^{}]*\})*\}|\.dsaf-styled-root|&|\s/g, "");
+/**
+ * The selectors of nested rules, written out as in a flat stylesheet, in the order of the scan: for each item of the list `told`, its
+ * branches, and `seen`, how many of them the scan has. It does not see a last item that is only filled in.
+ */
+function listOf(levels, root = "") {
+  let all = [{ text: root, isSeen: true }];
+  for (const level of levels) {
+    const [, at, list] = /^\s*(@at-root|@nest)?([^]*)$/i.exec(level);
+    const parts = list.trim() ? splitTopLevelCommas(list) : [""];
+    const under = (up, x) => (x.includes("&") ? x.replaceAll("&", up) : at?.toLowerCase() === "@at-root" ? x : `${up} ${x}`);
+    all =
+      all.length * parts.length > MAX_BRANCHES
+        ? all.map(({ text, isSeen }) => ({ text: under(text, list), isSeen }))
+        : all.flatMap((up) => parts.map((x, i) => ({ text: under(up.text, x), isSeen: up.isSeen && (parts.length === 1 || i < parts.length - 1 || withoutHoles(x).trim() !== "") })));
+  }
+  return all.map(({ text, isSeen }) => ({ seen: isSeen ? selectorBranches(withoutHoles(text)).length : 0, told: (text.trim() ? selectorBranches(text) : [""]).map(spelled) }));
+}
+const flatSelectors = (levels) => listOf(levels).flatMap(({ told }) => told);
+
+/** The selectors that the scan means with the places `bad`, as they are written. */
+function selectorsAt(levels, bad) {
+  if (!levels.join().match(HOLE_RE)) return bad.map(({ selector }) => spelled(selector));
+  const list = listOf(levels, bad.some(({ selector }) => selector.includes(ROOT)) ? ROOT : "");
+  const size = list.reduce((n, { seen }) => n + seen, 0);
+  if (bad.some(({ of }) => of !== size)) return list.flatMap(({ told }) => told); // not the list that the scan had
+  const places = new Set(bad.map(({ at }) => at));
+  let n = 0;
+  return list.flatMap(({ seen, told }) => {
+    const from = n;
+    n += seen;
+    if (told.length === seen) return told.filter((_, i) => places.has(from + i));
+    return seen === 0 || told.some((_, i) => i < seen && places.has(from + i)) ? told : [];
+  });
+}
 
 /** The forms of a declaration, a selector or a piece of script: one for each selector that it is for. */
 function formsInCode(src, f, { unit, part }) {
@@ -86,14 +125,8 @@ function formsInCode(src, f, { unit, part }) {
     }
   }
   // The scan knows which selectors of a list have the defect: the one with a ring is not one of them.
-  let bad = src.isJudged ? f[BAD_BRANCHES]?.get().map(spelled) : null;
-  // It leaves out what is filled in, `${Icon}:focus`, and that is a part of the name.
-  if (bad && levels.some((head) => head.includes("${"))) {
-    const known = new Set(bad.map(withoutHoles));
-    const told = flatSelectors(levels).filter((selector) => known.has(withoutHoles(selector)));
-    if (told.length > 0) bad = told;
-  }
-  return [...new Set(bad ?? flatSelectors(levels))].map((selector) => [own, selector, ...names].join("\0"));
+  const bad = src.isJudged ? f[BAD_BRANCHES]?.get() : null;
+  return [...new Set(bad ? selectorsAt(levels, bad) : flatSelectors(levels))].map((selector) => [own, selector, ...names].join("\0"));
 }
 
 /** What a finding stands on: `forms`, or `tag`, `part`, `name` and `content` of an element, or `isPage`. */

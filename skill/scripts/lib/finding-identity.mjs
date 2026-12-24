@@ -108,10 +108,10 @@ function holdsStyles(s, at) {
  * The parts of a stylesheet, a page or a script, `{ start, end, holes?, kind? }`: sorted by start, the outer one first.
  * `comments`: takes the comments in templates, which the lexer leaves in the text. `blocks`: takes the blocks of the styles,
  * from the selector to the end, `{ start, open, end }`. `tags`: takes the tags, `{ start, end, name, by }`, see tagAt.
+ * `holeEnds`: takes the `${...}` of templates, start -> end.
  */
-function scanUnits(text, file, spans, comments, blocks, tags) {
+function scanUnits(text, file, spans, comments, blocks, tags, holeEnds) {
   const units = [];
-  const holeEnds = new Map(); // the `${...}` of templates: start -> end
   const codeTemplates = new Map(); // those that hold styles or elements: start -> end
   // `s`: the text that is scanned, `at`: where it starts in the file. `holes`: parts that are units of their own.
   const push = (at, s, start, end, holes, kind, former) => {
@@ -467,19 +467,20 @@ export const normalizeUnit = (raw) =>
       .replace(/#([0-9a-f])\1([0-9a-f])\2([0-9a-f])\3(?:([0-9a-f])\4)?\b/g, "#$1$2$3$4")
   );
 
-/** A source file, prepared for `aboutOf`. `raw` has "\n" line breaks. `blocks`: those of the styles, see scanUnits. */
+/** A source file, prepared for `aboutOf`. `raw` has "\n" line breaks. `blocks`, `tags`, `holes`: see scanUnits. */
 export function readSource(raw, file) {
   let clean = raw;
   let units = [];
   const blocks = [];
   const tags = [];
+  const holes = new Map();
   if (JSON_RE.test(file)) {
     clean = scanCommentsPreservingLines(raw, false, false, { filePath: file }).cleaned;
     units = scanJson(clean);
   } else if (STYLESHEET_RE.test(file) || MARKUP_RE.test(file) || SCRIPT_RE.test(file)) {
     const { cleaned, stringSpans } = scanCommentsPreservingLines(raw, false, true, { filePath: file });
     const comments = [];
-    units = scanUnits(cleaned, file, stringSpans ?? [], comments, blocks, tags);
+    units = scanUnits(cleaned, file, stringSpans ?? [], comments, blocks, tags, holes);
     clean = cleaned;
     for (const [a, b] of comments.sort((x, y) => y[0] - x[0])) clean = clean.slice(0, a) + blank(clean.slice(a, b)) + clean.slice(b);
   } else if (/\.md$/i.test(file)) clean = raw.replace(/<!--[^]*?-->/g, blank);
@@ -490,7 +491,7 @@ export function readSource(raw, file) {
   }
   const lineStarts = [0];
   for (let i = raw.indexOf("\n"); i !== -1; i = raw.indexOf("\n", i + 1)) lineStarts.push(i + 1);
-  return { file, raw, clean, units, blocks, tags: tags.sort((x, y) => x.start - y.start), lineStarts };
+  return { file, raw, clean, units, blocks, tags: tags.sort((x, y) => x.start - y.start), holes, lineStarts };
 }
 
 // The elements whose end tag HTML lets out: what ends one when it starts.
