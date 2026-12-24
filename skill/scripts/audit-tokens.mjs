@@ -10883,6 +10883,7 @@ export function scanTarget(targetPath, options = {}) {
           ruleId: "dsaf/dtcg-invalid-composite",
           tier: "floor",
           severity: "error",
+          defectCount: issue.problems.length,
           message: issue.single
             ? `Invalid ${issue.compositeType} value on token '${issue.path}'${modeNote}: ${shown} (${issue.problems[0]}). Expected ${DTCG_SINGLE_EXPECTED[String(issue.compositeType).trim().toLowerCase()]}.`
             : `Invalid ${issue.compositeType} composite on token '${issue.path}'${modeNote}: ${shownProblems}. Every required sub-value must be present and be a valid value of its type or an alias to a token of that type.`,

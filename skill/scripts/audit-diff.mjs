@@ -19,7 +19,7 @@ import { DSAF_VERSION } from "./version.mjs";
 import { fileScanRuleIds } from "./rule-api.mjs";
 import { MODULE_RULES, legacyRuleIds } from "./rule-registry.mjs";
 import { decodeSourceBytes, deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
-import { aboutOf, identityKindOf, normalizeSnippet, normalizeUnit, normalizeValuePart, placeText, readSource, unitsByText, unitsIn } from "./lib/finding-identity.mjs";
+import { aboutOf, identityKindOf, normalizeSnippet, normalizeUnit, normalizeValuePart, messageText, placeText, readSource, unitsByText, unitsIn } from "./lib/finding-identity.mjs";
 
 export const DIFF_VERSION = DSAF_VERSION;
 const MAX_DIFF_JSON_BYTES = 20_000_000;
@@ -713,7 +713,7 @@ function sourceReader(repoRoot) {
  * `browser`: the options of the browser audit the findings come from. `loadSource`: a sourceReader.
  * `unit`: the part of the file that the finding stands on, the only thing that can move to another file; undefined when it
  * has none, or when it is not certain: then the finding is known by its rule, message and file.
- * `formerHash`: the hash that an entry can have from before the code was told from what is around it.
+ * `formerHashes`: other hashes that an entry of the finding can have, see `former` and `worse` of aboutOf.
  * `places`: the files that an entry of the finding can name. `earlier()`: the hashes that entries of earlier releases can
  * have for the finding, `[field, hash]`; `lineOneHash()`: one that names the page or line 1 of the file only.
  */
@@ -747,6 +747,7 @@ function buildV2Records(list, repoRoot, { browser = [], loadSource = sourceReade
     let snippetHash;
     let lineOne = null;
     let earlier = () => [];
+    let formerHashes = [];
     const about = isBrowser ? null : aboutOf(src, { ...finding, ruleId }, identityOfRule(ruleId));
     if (isBrowser) {
       // The browser audit names the element, not a source line: its findings on a local page all say line 1.
@@ -755,8 +756,11 @@ function buildV2Records(list, repoRoot, { browser = [], loadSource = sourceReade
       lineOne = () => (isRuntime ? normalizeSnippet(finding.selector ?? finding.storyId ?? "") : lineOf(finding.line) || ownValue());
     } else {
       // Not certain what it is about: the whole message, without the line numbers in it.
-      const told = () => `message\0${ownValue()}\0${normalizeUnit(String(finding.message ?? "").replace(/\bline \d+(?:\.\.\d+)?/g, "line"))}`;
-      snippetHash = SOURCE_HASH + hash16(about?.text ?? told());
+      const message = String(finding.message ?? "").replace(/\bline \d+(?:\.\.\d+)?/g, "line");
+      const told = (text) => `message\0${ownValue()}\0${normalizeUnit(text)}`;
+      const text = about?.text ?? told(messageText(message));
+      snippetHash = SOURCE_HASH + hash16(text);
+      formerHashes = [about?.former, about?.worse, about?.former || about?.part ? null : told(message)].filter((x) => x && x !== text).map((x) => SOURCE_HASH + hash16(x));
       earlier = () => [...(src ? earlierSnippets(src, finding, about?.unit ?? "") : []), ["snippetHash", ownValue()]].map(([field, snippet]) => [field, hash16(snippet)]);
       // Token rules reported line 1 of a JSON token file until they got real lines.
       if (src && hasLegacyLineOneKey(finding)) lineOne = () => lineOf(1);
@@ -766,7 +770,7 @@ function buildV2Records(list, repoRoot, { browser = [], loadSource = sourceReade
     const occurrence = seen.get(seenKey) ?? 0;
     seen.set(seenKey, occurrence + 1);
     const { defectCount } = finding;
-    return { ruleId, tier, file, snippetHash, occurrence, ...(defectCount > 0 ? { defectCount } : {}), ...(isBrowser ? { browser } : {}), finding, unit: about?.unit, formerHash: about?.former && SOURCE_HASH + hash16(about.former), places: [...new Set([file, place])], earlier, lineOneHash: () => lineOne && hash16(lineOne()) };
+    return { ruleId, tier, file, snippetHash, occurrence, ...(defectCount > 0 ? { defectCount } : {}), ...(isBrowser ? { browser } : {}), finding, unit: about?.unit, formerHashes, places: [...new Set([file, place])], earlier, lineOneHash: () => lineOne && hash16(lineOne()) };
   });
 }
 
@@ -1270,7 +1274,9 @@ function rootLabelOf(root) {
 /**
  * Refuses a run of another directory than the baseline is for: there every entry looks as if its file was gone, so a copy of
  * an accepted finding would pass as moved, and `write` and `prune` would drop the entries. `write` records the directory
- * (`root`). A baseline without it, or for a directory that is gone since, is for the directory that it is kept in; one that is
+ * (`root`). When the baseline lies in the scanned directory itself, where `write` puts it, and was written for one beside it,
+ * the directory was moved or copied as a whole, and the next `write` records the new one. A baseline without `root`, or for a
+ * directory that is gone since, is for the directory that it is kept in; one that is
  * kept elsewhere has to show that it is for this one and not for the Git root or the current directory above it: by more
  * entries with a file that is only here than with one that is only there. A file name that both have proves nothing.
  * Entries with the name of the scanned directory in front are always of the directory above.
@@ -1279,29 +1285,42 @@ function assertSameRoot(root, entries, baselinePath, recorded) {
   if (!root) return;
   const at = safeResolveReal(resolve(root));
   const top = findGitRoot(at);
-  const stop = (text) => {
-    throw Object.assign(new Error(`The baseline is not for ${text}`), { exitCode: 2 });
+  const file = baselinePath ? resolveWithExistingAncestor(resolve(baselinePath)) : "";
+  /** Stops with commands that work from the current directory. `for_`: the directory that the baseline is for. */
+  const stop = (why, for_, more = "") => {
+    const cwd = safeResolveReal(process.cwd());
+    const say = (path) => {
+      const text = escCtl(slashPath(relative(cwd, path)) || ".");
+      return /[^\w./@+-]/.test(text) ? `"${text}"` : text;
+    };
+    const own = join(at, ".dsaf/baseline.json");
+    const write = `'dsaf baseline write ${say(at)} --out ${say(own)}'`;
+    const ways = [
+      own === file ? `${existsSync(join(for_, ".dsaf/baseline.json")) ? `delete ${say(own)}` : `move ${say(own)} to ${say(join(for_, ".dsaf/baseline.json"))}`} and run ${write}` : existsSync(own) ? `use its own baseline, with '--finding-baseline ${say(own)}'` : `run ${write}`,
+      file && isWithinDir(for_, at) ? `run 'dsaf audit ${say(for_)} --scope ${say(join(cwd, relative(for_, at)))} --finding-baseline ${say(file)}'` : "",
+      more && own !== file && !existsSync(own) ? more.replace("%", say(own)) : "",
+    ].filter(Boolean);
+    const here = rootLabelOf(at);
+    throw Object.assign(new Error(`The baseline is not for ${here === "." ? "the root of the repository" : `the directory ${escCtl(here || say(at))}`}: ${why}. To have one for it, ${ways.join("; or ")}.`), { exitCode: 2 });
   };
-  const isKeptHere = Boolean(baselinePath) && isWithinDir(at, resolveWithExistingAncestor(resolve(baselinePath)));
+  const isKeptHere = Boolean(file) && isWithinDir(at, file);
   const own = top && typeof recorded === "string" && recorded ? resolve(safeResolveReal(top), recorded) : "";
   const isOwn = own === at;
-  if (own && !isOwn && isWithinDir(safeResolveReal(top), own) && existsSync(own) && !(isKeptHere && isWithinDir(own, at))) {
-    const nameOf = (label) => (label === "." ? "the root of the repository" : `the directory ${escCtl(label)}`);
-    const here = nameOf(rootLabelOf(at));
-    const scope = isWithinDir(own, at) ? slashPath(relative(own, at)) : "";
-    stop(`${here}: it was written for ${nameOf(recorded)}. ${scope ? `Run the audit there with '--scope ${scope}', or write` : "Write"} another baseline for ${here}.`);
+  if (own && !isOwn && isWithinDir(safeResolveReal(top), own) && existsSync(own)) {
+    const isBeside = !isWithinDir(own, at) && !isWithinDir(at, own);
+    const isMoved = isBeside ? [at, join(at, ".dsaf")].includes(dirname(file)) : isKeptHere && isWithinDir(own, at);
+    if (!isMoved) stop(`it was written for ${recorded === "." ? "the root of the repository" : `the directory ${escCtl(recorded)}`}`, own);
   }
   const above = [top, process.cwd()].filter(Boolean).map(safeResolveReal).filter((dir) => dir !== at && isWithinDir(dir, at));
   const files = [...new Set(entries.filter(({ file, browser }) => file && !browser && !file.startsWith("/")).map(({ file }) => file))];
   const only = (one, other) => files.filter((file) => existsSync(join(one, file)) && !existsSync(join(other, file)));
   for (const dir of files.length > 0 ? above : []) {
-    const scope = slashPath(relative(dir, at));
     const stray = only(dir, at);
     const isForHere = only(at, dir).length > stray.length;
-    const named = isForHere ? "" : stray.find((file) => file.startsWith(`${scope}/`));
+    const named = isForHere ? "" : stray.find((file) => file.startsWith(`${slashPath(relative(dir, at))}/`));
     if (!named && (isOwn || isKeptHere || isForHere)) continue;
     const why = named || stray.length > 0 ? `its entry for ${escCtl(named ?? stray[0])} is a file of the directory above` : "it does not say so, and its entries fit the directory above as well";
-    stop(`the directory ${scope}: ${why}. Run the audit of the whole directory with '--scope ${scope}' ('dsaf audit . --scope ${scope}').${named ? "" : ` If the baseline was written for ${scope}, keep it there, as ${scope}/.dsaf/baseline.json.`}`);
+    stop(why, dir, named ? "" : "if it was written for this directory, move it to %");
   }
 }
 
@@ -1328,7 +1347,7 @@ function currentsOf(list, { root, loadSource, isV1, isWaived = false, pathsOf = 
       finding: r.finding,
       defects: defects(r.finding),
       keys: [["key", keyed(r.snippetHash)]],
-      formerKeys: r.formerHash ? [["pkey", keyed(r.formerHash)], ["key", keyed(r.formerHash)]] : [],
+      formerKeys: r.formerHashes.flatMap((hash) => [["pkey", keyed(hash)], ["key", keyed(hash)]]),
       get earlierKeys() {
         return (this.earlierOnce ??= r.earlier().map(([field, hash]) => [field === "preciseHash" ? "pkey" : "key", keyed(hash)]));
       },
@@ -1342,7 +1361,7 @@ function currentsOf(list, { root, loadSource, isV1, isWaived = false, pathsOf = 
       unit: r.unit,
       browser: r.browser,
       // The finding as something that another one can be, as an entry is.
-      asItem: () => ({ entry: { ruleId: r.ruleId, tier: r.tier, file: r.file, snippetHash: r.snippetHash, defectCount: r.finding.defectCount, browser: r.browser }, key: keyed(r.snippetHash), pkey: r.formerHash ? keyed(r.formerHash) : "", fileKey: r.file, isEarlier: false, used: false }),
+      asItem: () => ({ entry: { ruleId: r.ruleId, tier: r.tier, file: r.file, snippetHash: r.snippetHash, defectCount: r.finding.defectCount, browser: r.browser }, key: keyed(r.snippetHash), pkey: r.formerHashes.length > 0 ? keyed(r.formerHashes[0]) : "", fileKey: r.file, isEarlier: false, used: false }),
     };
   });
 }

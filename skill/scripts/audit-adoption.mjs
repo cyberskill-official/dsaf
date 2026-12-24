@@ -3888,6 +3888,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
           severity: "warning",
           file: pkgRel,
           line: 1,
+          defectCount: fams.length,
           message: `Mode S package declares ${fams.length} competing animation libraries (${fams.join(", ")}); standardize on one motion runtime or CSS motion tokens.`,
         });
       }
@@ -3910,6 +3911,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       severity: "warning",
       file: existsSync(join(absRoot, "package.json")) ? "package.json" : animPkgFile || "package.json",
       line: 1,
+      defectCount: fams.length,
       message: `Mode S repository declares ${fams.length} competing animation libraries (${fams.join(", ")}); standardize on one motion runtime or CSS motion tokens.`,
     });
   }

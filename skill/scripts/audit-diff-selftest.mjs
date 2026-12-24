@@ -1684,13 +1684,13 @@ export function runSelfTest({
       comment:
         "floor-waiver-rejected unused-ignore waiver-malformed waiver-reason-weak",
       message:
-        "ci-soft-skip design-md-incomplete new-drift-finding policy-changed provenance-stale registry-schema-invalid regression-detected waiver-expired waiver-receipt-drift",
+        "new-drift-finding policy-changed provenance-stale registry-schema-invalid waiver-receipt-drift", // each with its reason in tests/rules/identity.mjs
       browser:
         "brand-drift-fail craft-accent-area-budget craft-all-caps-body craft-clipped-overflow craft-concentric-radius craft-control-rhythm craft-cramped-padding craft-edge-flush craft-gray-on-color craft-heading-orphan craft-heading-skip craft-justified-text craft-line-length craft-text-occlusion craft-tight-leading craft-tiny-text multipage-inconsistency runtime-broken-image runtime-check-failed runtime-contrast runtime-covered-text runtime-dark-light-patch runtime-diacritic-clip runtime-disabled-contrast runtime-disabled-cursor runtime-disabled-hover runtime-focus-leak runtime-focus-obscured runtime-focus-pixel-fail runtime-forced-colors runtime-interaction-fail runtime-invalid-disabled-distinction runtime-ios-input-zoom runtime-keyboard-trap runtime-label-in-name runtime-layout-clip runtime-modal-stack runtime-overflow runtime-pointer-cancellation runtime-reflow-400-overflow runtime-rtl runtime-screenshot-diff runtime-script-error runtime-shell-contract runtime-table-headers runtime-target-size runtime-text-spacing-clip runtime-theme-scope-leak runtime-wai-aria-fail runtime-wiring-diff runtime-zero-js-fail runtime-zoom-200-clip slop-ai-tell",
       project:
         "adoption-low story-coverage-gap",
       file:
-        "a11y-document-title a11y-landmark-main bilingual-parity-gap bundle-gzip-budget component-parity-gap duplicate-animation-lib llms-txt-missing manifest-coverage-gap optional-peer-leak rsc-barrel-use-client",
+        "a11y-document-title a11y-landmark-main bilingual-parity-gap bundle-gzip-budget ci-soft-skip component-parity-gap design-md-incomplete duplicate-animation-lib llms-txt-missing manifest-coverage-gap optional-peer-leak regression-detected rsc-barrel-use-client waiver-expired",
     };
     const listed = new Map(Object.entries(byKind).flatMap(([kind, ids]) => ids.split(" ").map((id) => [`dsaf/${id}`, kind])));
     for (const id of Object.keys(RULE_CATALOG)) assert.equal(identityOfRule(id)?.kind, listed.get(id) ?? "(not in the list)", `R14-gate-68: ${id}`);
@@ -1775,6 +1775,7 @@ export function runSelfTest({
     const pair = (bg, mode, ratio) => aboutOf(readSource(tokens, "t.tokens.json"), { ruleId: "dsaf/dtcg-contrast-fail", line: 1, message: `DTCG contrast fail (${mode}): color.text on ${bg} = ${ratio}:1 (< 4.5:1)` }, identityOfRule("dsaf/dtcg-contrast-fail")).text;
     assert.equal(pair("color.card", "light", 2.1), pair("color.card", "light", 2.2), "R14-gate-71: a pair");
     assert.equal(new Set([pair("color.card", "light", 2), pair("color.panel", "light", 2), pair("color.card", "dark", 2)]).size, 3, "R14-gate-71: another token or another mode is another pair");
+    assert.equal(pair("color.card", "default", 2), pair("color.card", "light", 2), "R14-gate-87: without a dark theme the light one is the default");
     // R14-agent-64: a `${mixin}` on a line of its own, and a tag with template code in it, is not a part of what stands beside it. An
     // entry from when it was one still answers for that code, for one finding.
     const dir = mkdtempSync(join(tmpdir(), "dsaf-r14-former-"));
@@ -1811,6 +1812,9 @@ export function runSelfTest({
     for (const [rule, message] of [
       ["component-parity-gap", (name, rest) => `Component '${name}' has incomplete 5-way parity (missing: ${rest}).`],
       ["bilingual-parity-gap", (name, rest) => `Locale '${name}' is missing ${rest.length} translation key(s): ${rest}.`],
+      ["ci-soft-skip", (name, rest) => `Skipped check '${name}': ${rest}`],
+      ["waiver-expired", (name, rest) => `Waiver for 'dsaf/${name}' on a.css expired on 2026-01-01 (owner: web, ticket: T-1): ${rest.length} finding(s) gate again.`],
+      ["design-md-incomplete", (name, rest) => `Agentic DESIGN.md completeness gap (Contract; 'contract' skips it): Missing ${name}: ${rest}.`],
       ["optional-peer-leak", (name, rest) => `Core entrypoint '${rest}' statically imports optional peerDependency '${name}'; isolate it.`],
     ]) {
       const text = (name, rest) => aboutOf(null, { ruleId: `dsaf/${rule}`, line: 1, message: message(name, rest) }, identityOfRule(`dsaf/${rule}`)).text;

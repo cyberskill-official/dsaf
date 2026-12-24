@@ -572,12 +572,14 @@ function textOf(src, unit) {
 
 // What a finding is about, by rule. A finding of the file scan or the token scan (custom rules too) has its place in the
 // source, line and column: "place". For the other rules, one kind each:
-//   "token"    a token in a JSON file, or a line of a Markdown file, and the names in the message (`namesIn`)
+//   "token"    a token in a JSON file with its value, or a line of a Markdown file, and the names in the message (`namesIn`)
 //   "comment"  the comment on the line, and the rule that it names
-//   "file"     the file, and the subject that the expression finds in the message; at most one finding for each subject
+//   "file"     the file, and the subject that the expression finds in the message; at most one finding for each subject. `former`:
+//              the one that an entry can have from before
 //   "project"  the scanned directory; at most one finding in a run
 //   "browser"  the element that the browser audit names (audit-diff.mjs)
-//   "message"  nothing but its message and its file
+//   "message"  its message and its file (`messageText`). tests/rules/identity.mjs has the reason for each: a message with a count
+//              or a list in it changes when a part of the finding is fixed.
 const of = (kind, ids, extra) => ids.split(" ").map((id) => [`dsaf/${id}`, { kind, ...extra }]);
 const KINDS = new Map([
   ...of("token", "dtcg-circular-ref dtcg-unresolved-ref dtcg-contrast-fail dtcg-contrast-possible dtcg-invalid-color dtcg-invalid-dimension dtcg-type-mismatch dtcg-invalid-font-weight dtcg-invalid-composite dtcg-missing-type dtcg-legacy-key dtcg-invalid-name token-syntax-contrast token-skeleton-contrast token-cvd-indistinct token-grade-contrast"),
@@ -586,12 +588,15 @@ const KINDS = new Map([
   ...of("place", "motion-raw-timing deprecated-prop-used"),
   ...of("file", "component-parity-gap bilingual-parity-gap", { subject: /^(?:Component|Locale) '([^']+)'/ }),
   ...of("file", "optional-peer-leak", { subject: /peerDependency '([^']+)'/ }),
-  ...of("file", "duplicate-animation-lib", { subject: /\(([^()]+)\)/ }),
-  ...of("file", "rsc-barrel-use-client bundle-gzip-budget llms-txt-missing manifest-coverage-gap a11y-document-title a11y-landmark-main"),
+  ...of("file", "design-md-incomplete", { subject: /skips it\): (Missing design-intent section: .+?|.+?)(?:: |\.$)/, worse: ["Dark palette missing keys", "Missing Light/Dark color mode parity"] }),
+  ...of("file", "duplicate-animation-lib", { former: /\(([^()]+)\)/ }),
+  ...of("file", "waiver-expired", { subject: /^Waiver for (.+? expired on \S+)/ }),
+  ...of("file", "ci-soft-skip", { subject: /^Skipped check '(.+?)':/ }),
+  ...of("file", "regression-detected rsc-barrel-use-client bundle-gzip-budget llms-txt-missing manifest-coverage-gap a11y-document-title a11y-landmark-main"),
   ...of("project", "adoption-low story-coverage-gap"),
   ...of("browser", "runtime-check-failed runtime-disabled-hover runtime-modal-stack runtime-forced-colors runtime-focus-obscured runtime-label-in-name runtime-pointer-cancellation runtime-wai-aria-fail runtime-broken-image runtime-script-error runtime-disabled-cursor runtime-focus-pixel-fail runtime-text-spacing-clip runtime-zoom-200-clip runtime-ios-input-zoom runtime-dark-light-patch runtime-theme-scope-leak runtime-diacritic-clip runtime-invalid-disabled-distinction runtime-zero-js-fail runtime-reflow-400-overflow runtime-table-headers runtime-overflow runtime-layout-clip runtime-target-size runtime-contrast runtime-focus-leak runtime-keyboard-trap runtime-disabled-contrast runtime-covered-text runtime-rtl runtime-shell-contract runtime-interaction-fail runtime-screenshot-diff runtime-wiring-diff"),
   ...of("browser", "brand-drift-fail multipage-inconsistency slop-ai-tell craft-gray-on-color craft-concentric-radius craft-control-rhythm craft-cramped-padding craft-tight-leading craft-line-length craft-heading-skip craft-tiny-text craft-text-occlusion craft-clipped-overflow craft-heading-orphan craft-justified-text craft-all-caps-body craft-edge-flush craft-accent-area-budget"),
-  ...of("message", "registry-schema-invalid design-md-incomplete waiver-expired waiver-receipt-drift provenance-stale regression-detected new-drift-finding policy-changed ci-soft-skip"),
+  ...of("message", "registry-schema-invalid waiver-receipt-drift provenance-stale new-drift-finding policy-changed"),
 ]);
 /** The kind of a rule. `isScanRule`: a rule of the file or token scan, or a custom rule. undefined: nobody has decided. */
 export const identityKindOf = (ruleId, isScanRule) => KINDS.get(ruleId) ?? (isScanRule ? { kind: "place" } : undefined);
@@ -599,16 +604,28 @@ export const identityKindOf = (ruleId, isScanRule) => KINDS.get(ruleId) ?? (isSc
 // dsaf/css-proliferation counts the values of a project, and names the place of the first one.
 const TOTAL_RE = /^High (.+?) proliferation:/;
 
-/** The names in the message of a token finding: both tokens of a pair and its mode, a token and its target. Never a value or a ratio. */
+/**
+ * What the message of a token finding names, never a ratio: `names`, both tokens of a pair, or a token and its target;
+ * `mode`, the theme; `sub`, the part of a typography value. `all`: these in one list.
+ */
 function namesIn(message) {
   const pair = /\(([^()]*)\): (\S.*?) on (\S.*?) = [\d.]+:1/.exec(message);
-  if (pair) return [pair[2], pair[3], pair[1]].map((name) => name.replace(/\s*\(#[^)]*\)/g, "").replace(/'/g, ""));
+  if (pair) {
+    const [fg, bg, mode] = [pair[2], pair[3], pair[1]].map((name) => name.replace(/\s*\(#[^)]*\)/g, "").replace(/'/g, ""));
+    return { names: [fg, bg], mode, sub: "", all: [fg, bg, mode] };
+  }
   const possible = /^Possible contrast pair: (.+?) is below /.exec(message);
-  if (possible) return [possible[1]];
+  if (possible) return { names: [possible[1]], mode: "", sub: "", all: [possible[1]] };
   const names = [...message.matchAll(/'([^']+)'/g)].slice(0, 2).map((m) => m[1]);
-  const mode = /\(mode ([^()]*)\)|\(([^()]*)\): '| in (\S+) mode\b/.exec(message);
-  return names.length > 0 ? [...names, mode?.[1] ?? mode?.[2] ?? mode?.[3] ?? "", /\(typography ([^()]*)\)/.exec(message)?.[1] ?? ""] : [];
+  const inMode = /\(mode ([^()]*)\)|\(([^()]*)\): '| in (\S+) mode\b/.exec(message);
+  const mode = inMode?.[1] ?? inMode?.[2] ?? inMode?.[3] ?? "";
+  const sub = /\(typography ([^()]*)\)/.exec(message)?.[1] ?? "";
+  return { names, mode, sub, all: names.length > 0 ? [...names, mode, sub] : [] };
 }
+
+/** The message, without where in a list or a text something is: a fix or a new entry above it changes that. */
+export const messageText = (message) =>
+  message.replace(/\b(items|files|waivers)\[\d+\]/g, "$1[]").replace(/\(\d+ bytes\)/g, "").replace(/(\bInvalid (?:JSON\b|provenance comment header)[^:]*): .*/s, "$1");
 
 /** Where a line starts and ends in the file, or null. */
 function lineAt(src, line) {
@@ -646,29 +663,78 @@ function unitUnder(src, finding, line) {
   return unit && !unit.holes?.some(([a, b]) => at >= a && at < b) ? unit : null;
 }
 
-/** The token of a JSON file that a finding names first, when it stands on the line of the finding. */
+/** The path of a token in a message: `space > md` for an invalid name, and an opacity behind it in "color.text @ 0.9 pulse". */
+const pathOf = (name) => name.replaceAll(" > ", ".").replace(/ @ .*/, "");
+
+/**
+ * The token of a JSON file that a finding names first, when it stands on the line of the finding; for one that the file does not
+ * write out (`$extends`) the group that it is in. A finding can name the theme in front of the path: "light.color.text".
+ */
 function tokenOf(src, names, line) {
   src.byPath ??= new Map(src.units.map((u) => [u.path, u]).reverse());
-  // A contrast finding can name the mode in front of the path, and an opacity behind it: "light.color.text @ 0.9 pulse".
-  const path = names[0].replaceAll(" > ", ".").replace(/ @ .*/, "");
-  const unit = src.byPath.get(path) ?? src.byPath.get(path.slice(path.indexOf(".") + 1));
-  return unit && unit.start < line.end && unit.end > line.start ? unit : null;
+  const path = pathOf(names[0]);
+  const isHere = (unit) => unit && unit.start < line.end && unit.end > line.start;
+  const own = src.byPath.get(path) ?? src.byPath.get(path.slice(path.indexOf(".") + 1));
+  if (own) return isHere(own) ? own : null;
+  for (const start of [path, path.replace(THEME_RE, "")]) {
+    for (let at = start; at.includes("."); ) {
+      at = at.slice(0, at.lastIndexOf("."));
+      if (isHere(src.byPath.get(at))) return src.byPath.get(at);
+    }
+  }
+  return null;
+}
+
+// The scan puts the theme of a file named light or dark in front of its tokens, and calls the light theme "default" while there
+// is no dark one. So neither is a part of what a finding is about: the name of a file, or a new theme, would change it.
+const THEME_RE = /^(?:light|dark)\./i;
+const EXTENSION_MODE_RE = /^(.+)\.\$?extensions\.(?:(?:com\.figma|org\.designtokens)\.)?modes?\.([^.]+)$/i;
+
+/** What a finding of a JSON token is about: the token with the value that is wrong, and the other names in the message. */
+function tokenAbout(src, finding, message, line) {
+  const { names, mode, sub, all } = namesIn(message);
+  const isNamed = /^dark$/i.test(mode) && /^dark\./i.test(names[0]);
+  const theme = isNamed || /^(?:default|light)$/i.test(mode) ? "" : mode;
+  const others = names.map((name) => name.replace(THEME_RE, ""));
+  const unit = tokenOf(src, names, line);
+  if (!unit) {
+    const told = names.reduce((text, name, i) => text.replaceAll(name, others[i]), messageText(message).replace(`(${mode})`, `(${theme})`));
+    return { text: ["token", "", normalizeUnit(told)].join("\0") };
+  }
+  const own = normalizeUnit(textOf(src, unit));
+  const former = pathOf(names[0]).endsWith(unit.path) ? ["token", own, ...all].join("\0") : undefined; // not the group of the token
+  // One finding for all that is wrong in the value: the number is in `defectCount`.
+  if (/^Invalid \S+ composite on /.test(message)) return { text: ["token", unit.path, others[0], theme].join("\0"), unit: own, former };
+  // An alias is known by its target. The value can have several.
+  if (/^dsaf\/dtcg-(?:unresolved|circular)-ref$/.test(finding.ruleId)) return { text: ["token", unit.path, ...others].join("\0"), unit: own, former };
+  if (!src.byMode) {
+    src.byMode = new Map();
+    for (const u of src.units) {
+      const [, path, name] = EXTENSION_MODE_RE.exec(u.path ?? "") ?? [];
+      if (path) src.byMode.set(`${path}\0${name.toLowerCase()}`, u);
+    }
+  }
+  const inMode = src.byMode.get(`${unit.path}\0${mode.toLowerCase()}`);
+  const value = (inMode ? [`${inMode.path}.${sub}`, inMode.path] : [`${unit.path}.$value.${sub}`, `${unit.path}.value.${sub}`, `${unit.path}.$root`]).map((path) => src.byPath.get(path)).find(Boolean) ?? unit;
+  return { text: ["token", normalizeUnit(textOf(src, value)), ...others, theme, sub].join("\0"), unit: own, former };
 }
 
 /**
  * What a finding is about: `text`, and `unit`, the part of its file that it stands on (normalised), when it has one. null
  * when that is not certain, so that the finding is known by its message and file alone. `part`: the entry of `src.units` for
  * `unit`. `former`: the `text` that a baseline can have from before a `${mixin}` in front of it, or a tag with
- * template code in it, was a part of its own.
+ * template code in it, was a part of its own, or from before a token was told from its theme. `worse`: the `text` of what the
+ * finding was when it was worse; that entry answers for it, and not the other way round.
  * `src`: its file, or null.
  */
-export function aboutOf(src, finding, { kind, subject } = {}) {
+export function aboutOf(src, finding, { kind, subject, worse, former: wasSubject } = {}) {
   const message = String(finding.message ?? "");
   const known = (unit, ...names) => ({ text: [kind, unit, ...names].join("\0"), unit });
   if (kind === "project") return { text: kind };
   if (kind === "file") {
     const name = subject ? subject.exec(message)?.[1] : "";
-    return name === undefined ? null : { text: `${kind}\0${name}` };
+    const formerName = wasSubject?.exec(message)?.[1];
+    return name === undefined ? null : { text: `${kind}\0${name}`, ...(formerName ? { former: `${kind}\0${formerName}` } : {}), ...(worse?.[0] === name ? { worse: `${kind}\0${worse[1]}` } : {}) };
   }
   const total = finding.ruleId === "dsaf/css-proliferation" && TOTAL_RE.exec(message);
   if (total) return { text: `total\0${total[1]}`, isTotal: true };
@@ -676,17 +742,15 @@ export function aboutOf(src, finding, { kind, subject } = {}) {
   if (!line) return null;
   if (kind === "comment") {
     const comment = normalizeUnit(commentOn(src, line));
-    return comment ? { text: [kind, comment, namesIn(message)[0] ?? ""].join("\0") } : null;
+    return comment ? { text: [kind, comment, namesIn(message).all[0] ?? ""].join("\0") } : null;
   }
   if (kind === "token") {
-    const names = namesIn(message);
+    const { all, names, mode, sub } = namesIn(message);
     if (names.length === 0) return null;
-    if (JSON_RE.test(src.file)) {
-      const unit = tokenOf(src, names, line);
-      return unit && known(normalizeUnit(textOf(src, unit)), ...names);
-    }
+    if (JSON_RE.test(src.file)) return tokenAbout(src, finding, message, line);
     const text = normalizeUnit(src.clean.slice(line.start, line.end));
-    return text ? { text: [kind, text, ...names].join("\0") } : null;
+    const theme = /^(?:default|light)$/i.test(mode) ? "" : mode;
+    return text ? { text: [kind, text, ...names, theme, sub].join("\0"), former: [kind, text, ...all].join("\0") } : null;
   }
   if (kind !== "place") return null;
   const unit = unitUnder(src, finding, line);

@@ -3639,8 +3639,8 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
       ? slashPath(relative(canonPathLossless(opts.reportRoot), resolve(waiversDirReal, WAIVERS_FILE))) || WAIVERS_FILE
       : WAIVERS_FILE);
   const extra = [];
-  const report = (e, ruleId, message, tier = "floor") =>
-    extra.push({ file: waiverFile, line: 1, ruleId, tier, severity: tier === "floor" ? "error" : "warning", targetRuleId: e.rule, message, ...trail(e) });
+  const report = (e, ruleId, message, tier = "floor", defectCount = 0) =>
+    extra.push({ file: waiverFile, line: 1, ...(defectCount > 0 ? { defectCount } : {}), ruleId, tier, severity: tier === "floor" ? "error" : "warning", targetRuleId: e.rule, message, ...trail(e) });
   const effProfile = opts.profile || opts.config?.profile || "strict";
   const effRuleSet = opts.ruleSet !== undefined && opts.ruleSet !== null ? opts.ruleSet : opts.config?.ruleSet || null;
   const entryRejection = (e) =>
@@ -3723,7 +3723,8 @@ export function applyCentralWaivers(findings, waivers, opts = {}) {
       x.e,
       "dsaf/waiver-expired",
       `Waiver for '${x.e.rule}' on ${scope(x.e)} expired on ${x.e.expires} (${who(x.e)}); ${back > 0 ? `${back} finding(s) it covered are active again. Fix them or renew the entry.` : "it matches no finding. Delete the entry."}`,
-      "reflex"
+      "reflex",
+      back
     );
   }
   const active = [];

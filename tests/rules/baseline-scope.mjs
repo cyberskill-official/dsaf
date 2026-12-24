@@ -28,6 +28,7 @@ const PAIRS = {
   "rsc-barrel-use-client": ["after-leading-comment", "directive-in-leaf"],
   "optional-peer-leak": ["direct-import-in-entry", "adapter-outside-entry-graph"],
   "token-cvd-indistinct": ["delta-e-7.97.tokens.json", "identical.tokens.json", "invalid"],
+  "token-syntax-contrast": ["pale-on-white.tokens.json", "ratio-4.49.tokens.json", "invalid"],
 };
 const put = (dir, files) => {
   for (const [rel, text] of Object.entries(files)) {

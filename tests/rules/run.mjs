@@ -49,6 +49,7 @@ import { cases as a11yTable } from "./a11y-table.mjs";
 import "./baseline-scope.mjs";
 import { PUBLISHED, docsTables, publishedPairs, wrongPairs } from "./contrast-pairs.mjs";
 import { docsTable as fixTable, wrongStatements } from "./fix-table.mjs";
+import { BY_MESSAGE } from "./identity.mjs";
 
 process.env.DSAF_PROFILE = "strict";
 process.env.DSAF_TEST_TODAY = "2026-06-15";
@@ -61,6 +62,8 @@ const craft = await import("../../skill/scripts/audit-craft-slop.mjs");
 const { audit } = await import("../../skill/scripts/index.mjs");
 const { applyFloorFixes } = await import("../../skill/scripts/fix-floor.mjs");
 const { auditModeSEngineeringDiscipline } = await import("../../skill/scripts/audit-adoption.mjs");
+const { identityOfRule } = await import("../../skill/scripts/audit-diff.mjs");
+const { aboutOf, messageText, readSource } = await import("../../skill/scripts/lib/finding-identity.mjs");
 
 const optionsOf = (abs) => {
   const file = join(abs, "_options.json");
@@ -204,6 +207,28 @@ for (const rule of ruleDirs) {
     });
   }
 }
+
+test("identity.mjs: the rules whose findings a baseline knows by their message are listed, each with a reason (R14-gate-87)", () => {
+  const listed = Object.keys(BY_MESSAGE).map((id) => `dsaf/${id}`);
+  assert.deepEqual(Object.keys(RULE_CATALOG).filter((id) => identityOfRule(id).kind === "message").sort(), listed.sort());
+  const byMessage = new Map(listed.map((id) => [id, 0]));
+  for (const rule of ruleDirs) {
+    const ruleDir = join(HERE, rule);
+    for (const kind of ["valid", "invalid"]) for (const name of filesIn(join(ruleDir, kind), scannerOf(ruleDir) !== "hook")) {
+      const abs = join(ruleDir, kind, name);
+      for (const f of allFindingsOf(ruleDir, kind, name)) {
+        const identity = identityOfRule(f.ruleId);
+        if (identity.kind === "browser") continue;
+        const path = statSync(abs).isDirectory() ? [abs, join(ruleDir, "_context"), join(abs, "after")].map((dir) => join(dir, f.file ?? "")).find((p) => existsSync(p) && statSync(p).isFile()) : abs;
+        if (aboutOf(path ? readSource(readFileSync(path, "utf8").replace(/\r\n?/g, "\n"), path) : null, f, identity)) continue;
+        assert.ok(byMessage.has(f.ruleId), `${rule} ${kind}/${name}: nothing but its message says what a finding of ${f.ruleId} is about: ${f.message}`);
+        byMessage.set(f.ruleId, byMessage.get(f.ruleId) + 1);
+        assert.doesNotMatch(messageText(f.message), /\[\d+\]|\(\d+ bytes\)/, "the place in a list, a size");
+      }
+    }
+  }
+  for (const [id, n] of byMessage) assert.ok(n > 0, `control: a fixture of ${id}`);
+});
 
 const wrongCases = (cases) => {
   const wrong = [];

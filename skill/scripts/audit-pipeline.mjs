@@ -1708,6 +1708,7 @@ export function runAuditPipeline(optsArg = {}) {
         .split(/\r?\n/)
         .map((l) => l.trim())
         .find(Boolean);
+      const count = Number(/(\d+) unresolved regression/.exec(regMsg)?.[1]); // the comparison is a run of its own
       let regFile = "audit-diff.md";
       if (regressionDiff.reportFile) {
         const relReg = slashPath(relative(target, regressionDiff.reportFile));
@@ -1721,6 +1722,7 @@ export function runAuditPipeline(optsArg = {}) {
         severity: "error",
         file: regFile,
         line: 1,
+        ...(count > 0 ? { defectCount: count } : {}),
         message: regMsg ? regMsg.slice(0, 240) : "Scorecard regression detected against baseline.",
       });
     }

@@ -2272,14 +2272,14 @@ function evaluateCompleteness(parsed, rawText) {
     const aliases = OMITTED_ALIASES[lowId];
     return Array.isArray(aliases) && aliases.some((a) => omittedNorm.has(a));
   };
-  const pushItem = (id, label, passed, detail) => {
+  const pushItem = (id, label, passed, detail, count) => {
     if (passed) present.push({ id, label });
     else if (isOmitted(id, label)) omittedList.push({ id, label });
-    else missing.push({ id, label, detail });
+    else missing.push({ id, label, detail, ...(count > 0 ? { count } : {}) });
   };
 
-  pushItem("light-dark-parity", "Light/Dark parity", checks.lightDarkParity.passed, checks.lightDarkParity.detail);
-  pushItem("state-tokens", "Interactive state tokens (-hover/-focus/-pressed/-disabled)", checks.stateTokens.passed, checks.stateTokens.detail);
+  pushItem("light-dark-parity", "Light/Dark parity", checks.lightDarkParity.passed, checks.lightDarkParity.detail, missingDarkKeys.length);
+  pushItem("state-tokens", "Interactive state tokens (-hover/-focus/-pressed/-disabled)", checks.stateTokens.passed, checks.stateTokens.detail, missingStates.length);
   pushItem("prefers-reduced-motion", "prefers-reduced-motion contract", checks.prefersReducedMotion.passed, checks.prefersReducedMotion.detail);
   pushItem("rtl-support", "RTL / logical-property support", checks.rtlSupport.passed, checks.rtlSupport.detail);
   pushItem("focus-ring", "Focus ring (:focus-visible) contract", checks.focusRing.passed, checks.focusRing.detail);
@@ -3119,6 +3119,7 @@ export function auditDesignMd(targetPath, opts = {}) {
       tier: "finish",
       severity: "note",
       gap: gap.id,
+      ...(gap.count > 0 ? { defectCount: gap.count } : {}),
       message: `DESIGN.md incomplete (DSAF extension beyond the DESIGN.md spec; --spec-only skips it): ${gap.detail}`,
     });
   }

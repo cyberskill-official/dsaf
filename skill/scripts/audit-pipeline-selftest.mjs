@@ -4134,8 +4134,7 @@ function selfTestBaselineOracle(root, runAuditPipeline) {
         if ((added.get(rule) ?? 0) > 0) seen.add(rule);
         assert.ok((isNew.get(rule) ?? 0) >= (added.get(rule) ?? 0), `${label}: ${isNew.get(rule) ?? 0} new ${rule}, ${added.get(rule)} added: ${what} ${JSON.stringify([diff.newFindings, diff.movedFindings])}`);
       }
-      // A registry finding is known by its message, which counts the items in front of it: one more item there makes it another.
-      for (const [rule, n] of resolved) if (rule !== "registry-schema-invalid" && before.some((d) => d.rule === rule)) assert.ok(n <= (gone.get(rule) ?? 0), `${label}: ${n} resolved ${rule}, ${gone.get(rule) ?? 0} gone: ${what} ${JSON.stringify(diff.resolvedBaselineEntries)}`);
+      for (const [rule, n] of resolved) if (before.some((d) => d.rule === rule)) assert.ok(n <= (gone.get(rule) ?? 0), `${label}: ${n} resolved ${rule}, ${gone.get(rule) ?? 0} gone: ${what} ${JSON.stringify(diff.resolvedBaselineEntries)}`);
     };
     const own = [...added.keys()].filter((rule) => rule !== browserRule);
     const report = audit(scope ? { scope } : {});
@@ -4462,6 +4461,7 @@ function selfTestBaselineReports(root, runAuditPipeline) {
   selfTestBaselineLeft({ root, run, project, put, color, filler, inkTokens });
   selfTestBaselineOneMore({ root, run, put, runAuditPipeline });
   selfTestBaselineAtBase({ root, run, put, runAuditPipeline });
+  selfTestBaselineSameThing({ root, put, runAuditPipeline });
 
   // R14-gate-67: an entry of the legacy format whose file is gone goes when the baseline is rewritten, whatever its rule.
   const legacy = join(place.dir, ".dsaf/legacy.json"); // it does not say which directory it is for, so it lies there
@@ -4599,6 +4599,221 @@ const waiver = waived ? `/* dsaf-ignore ${rule} -- legacy partner style kept unt
 }
 
 /**
+ * R14-gate-87: a change that only fixes something, or gives a file or a package another name, never makes a finding new. What a
+ * finding counts or lists, the place in a list, and the theme that the scan adds to the name of a token are not a part of what
+ * it is about. A row: the accepted files, the change (null: the file is deleted), and how many findings are new.
+ */
+function selfTestBaselineSameThing({ root, put, runAuditPipeline }) {
+  const colors = (values, more = {}) => ({ color: { $type: "color", ...Object.fromEntries(Object.entries(values).map(([k, v]) => [k, typeof v === "string" ? { $value: v } : v])) }, ...more });
+  const [bad, good] = [{ text: "#777777", bg: "#888888" }, { text: "#ffffff", bg: "#000000" }];
+  const three = { ...bad, x: "#12345" };
+  const inDark = (value, dark) => ({ $value: value, $extensions: { mode: { dark } } });
+  const type = (weight, size) => ({ type: { body: { $type: "typography", $value: { fontFamily: "Inter", fontSize: size, fontWeight: weight, letterSpacing: "0px", lineHeight: 1.5 } } } });
+  const border = (...parts) => ({ line: { $type: "border", x: { $value: { color: "#0f172a", ...Object.fromEntries(parts) } } } });
+  const roles = { cvd: { $type: "color", status: { error: { $value: "#c0504d" }, success: { $value: "#40aa2a" } }, blue: { 100: { $value: "#dbeafe" }, 600: { $value: "#bfdbfe" } } } };
+  const group = { base: { $type: "color", text: { $value: "#777777" }, bg: { $value: "#888888" } }, ui: { $extends: "{base}" } };
+  const rootToken = { text: { $type: "color", $root: { $value: "#777777" } }, bg: { $type: "color", $root: { $value: "#888888" } } };
+  const md = (names, more = "") => `---\nname: Acme\ncolors:\n${Object.entries(names).map(([k, v]) => (typeof v === "string" ? `  ${k}: "${v}"\n` : `  ${k}:\n${Object.entries(v).map(([a, b]) => `    ${a}: "${b}"\n`).join("")}`)).join("")}---\n# Acme\n${more}`;
+  const light = { primary: "#112233", ink: "#111111", paper: "#ffffff" };
+  const color = (...names) => names.map((n) => `.${n} { color: #f00100; }\n`).join("");
+  const why = { reason: "legacy partner colour kept until the contract ends", owner: "design" };
+  const expired = (...files) => ({ waivers: files.map((file) => ({ rule: "dsaf/hardcoded-color", files: [file], ...why, expires: "2024-01-01" })) });
+  const receipt = (path) => ({ tier: "reflex", reason: why.reason, ...(path ? { evidence: { [path]: `sha256:${"0".repeat(64)}` } } : {}) });
+  const item = (name, path, more = { type: "registry:ui" }) => ({ name, type: "registry:ui", files: [{ path, ...more }] });
+  const [okItem, noType, outside] = [(n) => item(n, "a.tsx"), (n) => item(n, "x.tsx", {}), (n) => item(n, "../x.tsx")];
+  const ui = (animations = {}, ...items) => ({
+    "package.json": { name: "@acme/ui", version: "1.0.0", main: "src/index.ts", peerDependencies: { react: "*" }, dependencies: animations },
+    ".storybook/main.ts": "export default {};\n",
+    "src/index.ts": 'export * from "./components/Card";\n',
+    "src/components/Card.tsx": 'import React from "react";\nexport function Card() {\n  return <section>x</section>;\n}\n',
+    "tokens/b.tokens.json": colors({ ink: "#112233" }),
+    ...(items.length > 0 ? { "registry.json": { name: "acme", items } } : {}),
+  });
+  const [gsap, anime, framer] = [{ gsap: "1" }, { animejs: "1" }, { "framer-motion": "1" }];
+  const t = (name, value) => ({ [`tokens/${name}.json`]: value });
+  const rows = [
+    ...[["colors", "a.light"], ["dark", "night"], ["light", "colors"], ["light", "dark"], ["colors", "dark"]].map(([a, b]) => [`${a} is called ${b}`, t(a, { ...colors(three), ...roles }), { ...t(a, null), ...t(b, { ...colors(three), ...roles }) }, 0]),
+    ["a file with $extends is called light", t("a", group), { ...t("a", null), ...t("light", group) }, 0],
+    ["a file with $root is called dark", t("a", rootToken), { ...t("a", null), ...t("dark", rootToken) }, 0],
+    ["a dark theme comes in a file", t("colors", colors(three)), t("dark", colors(good)), 0],
+    ["a dark theme comes, and the file is called light", t("colors", colors(bad)), { ...t("colors", null), ...t("light", colors(bad)), ...t("dark", colors(good)) }, 0],
+    ["a dark theme comes in the same file", t("colors", colors(three)), t("colors", colors(three, { dark: colors(good) })), 0],
+    ["the dark theme goes", { ...t("colors", colors(three)), ...t("dark", colors(good)) }, t("dark", null), 0],
+    ["a bad dark theme in a file", t("colors", colors(bad)), t("dark", colors(bad)), 1],
+    ["a bad dark theme in the same file", t("colors", colors(bad)), t("colors", colors(bad, { dark: colors(bad) })), 1],
+    ["a bad dark value of the token", t("colors", colors(bad)), t("colors", colors({ ...bad, text: inDark("#777777", "#878787") })), 1],
+    ["the background is fixed in light, and bad in dark", t("colors", colors(bad)), t("colors", colors({ ...bad, bg: inDark("#000000", "#888888") })), 1],
+    ["the light one is dark, and a light one comes", t("light", colors(bad)), t("dark", colors(bad)), 1],
+    ["the light pair is fixed, the dark one is not", t("a", colors({ text: inDark("#777777", "#787878"), bg: "#808080" })), t("a", colors({ text: inDark("#000000", "#787878"), bg: "#808080" })), 0],
+    ["the light value is fixed, the dark one is not", t("a", colors({ x: inDark("#12345", "#12") })), t("a", colors({ x: inDark("#123456", "#12") })), 0],
+    ["the dark value is fixed, the light one is not", t("a", colors({ x: inDark("#12345", "#12") })), t("a", colors({ x: inDark("#12345", "#121212") })), 0],
+    ["another bad dark value", t("a", colors({ x: inDark("#12345", "#12") })), t("a", colors({ x: inDark("#12345", "#13") })), 1],
+    ["the size is fixed, the weight is not", t("a", type(1200, "16")), t("a", type(1200, "16px")), 0],
+    ["another bad weight", t("a", type(1200, "16px")), t("a", type(1300, "16px")), 1],
+    ["one of two references is fixed", t("a", type("{w.none}", "{s.none}")), t("a", type("{w.none}", "16px")), 0],
+    ["one of two missing parts is there", t("a", border()), t("a", border(["width", "1px"])), 0],
+    ["one more missing part", t("a", border(["width", "1px"])), t("a", border()), 1],
+    ["DESIGN.md: one of the states is there", { "DESIGN.md": md(light) }, { "DESIGN.md": md({ ...light, "primary-hover": "#112244" }) }, 0],
+    ["DESIGN.md: one state less", { "DESIGN.md": md({ ...light, "primary-hover": "#112244" }) }, { "DESIGN.md": md(light) }, 1],
+    ["DESIGN.md: a part of the dark theme", { "DESIGN.md": md({ light }) }, { "DESIGN.md": md({ light, dark: { primary: "#aabbcc" } }) }, 0],
+    ["DESIGN.md: one more dark colour", { "DESIGN.md": md({ light, dark: { primary: "#aabbcc" } }) }, { "DESIGN.md": md({ light, dark: { primary: "#aabbcc", ink: "#eeeeee" } }) }, 0],
+    ["DESIGN.md: the dark theme goes", { "DESIGN.md": md({ light, dark: { primary: "#aabbcc", ink: "#eeeeee" } }) }, { "DESIGN.md": md({ light }) }, 1],
+    ["DESIGN.md: a section is there", { "DESIGN.md": md(light) }, { "DESIGN.md": md(light, "## Known Gaps\n\nNone.\n") }, 0],
+    ["an expired waiver: one of two findings is fixed", { "a.css": color("a", "b"), ".dsaf/waivers.json": expired("*.css") }, { "a.css": color("a") }, 0],
+    ["an expired waiver: all findings are fixed", { "a.css": color("a", "b"), ".dsaf/waivers.json": expired("*.css") }, { "a.css": ".a { margin: 0; }\n" }, 0],
+    ["an expired waiver: one more finding", { "a.css": color("a"), ".dsaf/waivers.json": expired("*.css") }, { "b.css": color("b") }, 2],
+    ["another expired waiver", { "a.css": color("a"), ".dsaf/waivers.json": expired("*.css") }, { ".dsaf/waivers.json": expired("*.css", "x/*.css") }, 1],
+    ["a receipt: another waiver above it", { "a.css": color("a"), "scores.json": { waivers: [receipt("a.css")] } }, { "scores.json": { waivers: [receipt(), receipt("a.css")] } }, 0],
+    ["one more receipt", { "a.css": color("a"), "scores.json": { waivers: [receipt("a.css")] } }, { "b.css": "", "scores.json": { waivers: [receipt("a.css"), receipt("b.css")] } }, 1],
+    ["registry: another item above it", ui({}, okItem("a"), outside("b")), ui({}, okItem("n"), okItem("a"), outside("b")), 0],
+    ["registry: the first of two is fixed", ui({}, noType("a"), noType("b")), ui({}, okItem("a"), noType("b")), 0],
+    ["registry: one more", ui({}, noType("a")), ui({}, noType("a"), noType("b")), 1],
+    ["registry: another error", ui({}, noType("a")), ui({}, outside("a")), 1],
+    ["animation: one of three goes", ui({ ...gsap, ...anime, ...framer }), ui({ ...gsap, ...anime }), 0],
+    ["animation: one more", ui({ ...gsap, ...anime }), ui({ ...gsap, ...anime, ...framer }), 1],
+  ];
+  const dir = join(root, "same-thing");
+  const save = (files) => {
+    rmSync(dir, { recursive: true, force: true });
+    put(dir, Object.fromEntries(Object.entries({ "package.json": "{}", ...files }).filter(([, v]) => v !== null).map(([f, v]) => [f, typeof v === "string" ? v : `${JSON.stringify(v, null, 2)}\n`])));
+  };
+  const audit = (options) => runAuditPipeline({ target: dir, waivers: loadWaivers(dir), maxFindingsInSummary: 0, failOn: "none", failOnUnanalysed: false, ...options });
+  const base = join(root, "same-thing.json");
+  const accept = () => {
+    rmSync(base, { force: true });
+    return writeFindingBaseline(audit(), base, { repoRoot: dir, rootDir: root });
+  };
+  const gate = (more = {}) => {
+    const { findingBaselineDiff: diff } = audit({ findingBaselinePath: base, scopeNew: true, failOnNew: true, ...more });
+    return [diff.newCount, JSON.stringify(diff.newFindings.map((f) => [f.file, f.line, f.message]))];
+  };
+  const isTodaySet = process.env.DSAF_TEST_TODAY;
+  process.env.DSAF_TEST_TODAY = "2026-06-15";
+  try {
+    for (const [name, before, change, expected] of rows) {
+      // An unused token of DESIGN.md is a finding of its own.
+      const rules = { "dsaf.config.json": { rules: { "dsaf/design-md-orphan-token": "off" } } };
+      save({ ...before, ...rules });
+      assert.ok(accept().entries.length > 0, `R14-gate-87 control: ${name}`);
+      assert.equal(gate()[0], 0, `R14-gate-87 ${name}: unchanged`);
+      save({ ...before, ...change, ...rules });
+      const [count, text] = gate();
+      assert.equal(count, expected, `R14-gate-87 ${name}: ${text}`);
+    }
+    // The regressions of a scorecard are one finding.
+    save({ "a.css": ".a { margin: 0; }\n" });
+    const scores = (drops) => ({ schema: "dsaf-scores/2", type: "visual", criteria: { before: Object.fromEntries(["V01", "V02", "V03"].map((id, i) => [id, i < drops ? { score: 0, findings: ["F-1"] } : { score: 2, findings: [] }])) }, phases: { before: { total: 100 } } });
+    const compared = (drops) => {
+      put(root, { "scores-before.json": JSON.stringify(scores(0)), "scores-now.json": JSON.stringify(scores(drops)) });
+      return { baselinePath: join(root, "scores-before.json"), currentPath: join(root, "scores-now.json") };
+    };
+    rmSync(base);
+    writeFindingBaseline(audit(compared(2)), base, { repoRoot: dir, rootDir: root });
+    assert.deepEqual([2, 1, 3].map((drops) => gate(compared(drops))[0]), [0, 0, 1], "R14-gate-87: regressions");
+
+    // R14-gate-88: a baseline of an earlier release, and one from before the names of a theme, a number or a place in a list were
+    // left out, answer for the same code.
+    const project = {
+      ...ui({ ...gsap, ...anime }, okItem("a"), outside("b")),
+      ...t("colors", colors(bad)), ...t("dark", { ...colors({ x: "#12345" }), ...border() }), ...t("type", type(1200, "{s.none}")),
+      "DESIGN.md": md({ light, dark: { primary: "#aabbcc" } }),
+      "a.css": color("a", "b"), ".dsaf/waivers.json": expired("*.css"), "scores.json": { waivers: [receipt("a.css")] },
+    };
+    save(project);
+    const written = [
+      ["waiver-expired", "reflex", ".dsaf/waivers.json", "021fb596db81e6d0", "a4d896a13d4635a3"],
+      ["design-md-incomplete", "finish", "DESIGN.md", "cb3f91d54eee30e5", "03698627d082293a 5c96636c3fbcbb58 5d08115f9f308b71 68b4576956acfc7d 891bbe16aad90a32 9bebd0dc1d9ad14a b0e92e646836882a b9f9e609ac6beb1a c2858f50b6329063 d0b9d1af1c419037 d4bcf5443dd29373 dbe703a59c35c486"],
+      ["duplicate-animation-lib", "reflex", "package.json", "021fb596db81e6d0", "ecd124438610c070"],
+      ["registry-schema-invalid", "floor", "registry.json", "021fb596db81e6d0", "3f65c587879a18a8"],
+      ["waiver-receipt-drift", "reflex", "scores.json", "021fb596db81e6d0", "d1b7de83578c4391"],
+      ["dtcg-contrast-fail", "floor", "tokens/colors.json", "1bdfda7a7d5cbc9f", "42744c5e15aa2eaf e2c2d42c28f850c9"],
+      ["dtcg-invalid-color", "floor", "tokens/dark.json", "78754a322222793e", "c72ef59eba974b45"],
+      ["dtcg-invalid-composite", "floor", "tokens/dark.json", "29aca1192ee03cb4", "5b893b4cee113a23"],
+      ["dtcg-invalid-font-weight", "floor", "tokens/type.json", "92425c396b7cbc67", "72c20d6ef3b2a287"],
+      ["dtcg-unresolved-ref", "floor", "tokens/type.json", "29aca1192ee03cb4", "e3bf6514f42c26a7"],
+    ];
+    for (const [name, listOf] of [
+      ["an earlier release", (row) => row[4].split(" ").map((_, occurrence) => ({ snippetHash: row[3], occurrence }))],
+      ["before", (row) => row[4].split(" ").map((hash) => ({ snippetHash: `s:${hash}`, occurrence: 0 }))],
+    ]) {
+      const entries = written.flatMap((row) => listOf(row).map((e) => ({ ruleId: `dsaf/${row[0]}`, tier: row[1], file: row[2], ...e })));
+      writeFileSync(base, JSON.stringify({ schema: "dsaf-finding-baseline/2", profile: "strict", ruleSet: "2026.12", entries }));
+      const { findingBaselineDiff: diff } = audit({ findingBaselinePath: base });
+      const missed = diff.newFindings.filter((x) => written.some(([rule]) => x.ruleId === `dsaf/${rule}`));
+      assert.deepEqual([missed, diff.movedCount, diff.resolvedCount, diff.baselinedCount], [[], 0, 0, entries.length], `R14-gate-88: ${name}`);
+    }
+
+    // R14-gate-90: the same, in random steps. Each part of the project has some defects; a step fixes one, puts something good
+    // beside it, or gives a file another name. Then one defect comes, and it is new.
+    let seed = 90;
+    const rnd = (n) => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8) % n;
+    const pick = (list) => list[rnd(list.length)];
+    const names = ["colors", "light", "dark", "night", "a.light", "a.dark", "brand"];
+    const seen = {};
+    for (let round = 0; round < 60; round++) {
+      // Each has its number of defects, the most it can have, and what it is made of.
+      const parts = {
+        x: rnd(3), pairs: rnd(3), composite: rnd(3), type: rnd(3), refs: rnd(3), states: rnd(5), dark: rnd(3), hidden: rnd(3), items: rnd(3), animations: rnd(3),
+      };
+      const most = { x: 2, pairs: 2, composite: 2, type: 1, refs: 2, states: 4, dark: 2, hidden: 2, items: 2, animations: 2 };
+      parts.type = Math.min(parts.type, 1);
+      const state = { file: pick(names), theme: "", above: 0 };
+      const files = () => {
+        const { x, pairs, composite, type: weight, refs, states, dark, hidden, items, animations } = parts;
+        const pairOf = (i) => (i < pairs ? bad : good);
+        const token = {
+          ...Object.fromEntries([0, 1].map((i) => [`p${i}`, { $type: "color", text: { $value: pairOf(i).text }, bg: { $value: pairOf(i).bg }, x: { $value: i < x ? `#1234${i}` : "#123456" } }])),
+          line: { $type: "border", x: { $value: { color: "#0f172a", ...(composite < 1 ? { width: "1px" } : {}), ...(composite < 2 ? { style: "solid" } : {}) } } },
+          ...type(weight ? 1200 : 400, "16px"),
+          space: { $type: "dimension", ...Object.fromEntries([0, 1].map((i) => [`r${i}`, { $value: i < refs ? `{space.none${i}}` : "4px" }])) },
+        };
+        const theme = Object.fromEntries([0, 1].map((i) => [`p${i}`, { $type: "color", text: { $value: good.text }, bg: { $value: good.bg } }]));
+        const md3 = { light: { ...light, ...Object.fromEntries(["hover", "focus", "pressed", "disabled"].slice(states).map((s) => [`primary-${s}`, "#112244"])) } };
+        md3.dark = { ...md3.light, primary: "#aabbcc", ...(dark > 0 ? { ink: undefined } : {}), ...(dark > 1 ? { paper: undefined } : {}) };
+        for (const key of Object.keys(md3.dark)) if (md3.dark[key] === undefined) delete md3.dark[key];
+        return {
+          ...ui(Object.assign({}, ...[gsap, anime, framer].slice(0, animations ? animations + 1 : 1)), ...Array.from({ length: state.above }, (_, i) => okItem(`n${i}`)), ...["a", "b"].map((n, i) => (i < items ? noType(n) : okItem(n)))),
+          ...t(state.file, state.theme === "group" ? { ...token, dark: theme } : token),
+          ...(state.theme === "file" ? t("theme.dark", theme) : {}),
+          "DESIGN.md": md(md3),
+          "a.css": hidden > 0 ? color(...["a", "b"].slice(0, hidden)) : ".a { margin: 0; }\n",
+          ".dsaf/waivers.json": expired("*.css"),
+          "dsaf.config.json": { rules: { "dsaf/design-md-orphan-token": "off" } },
+        };
+      };
+      save(files());
+      accept();
+      const steps = [];
+      for (let n = 1 + rnd(4); n > 0; n--) {
+        const step = pick(["fix", "fix", "fix", "rename", "theme", "above"]);
+        const part = pick(Object.keys(parts).filter((p) => parts[p] > 0).concat("none"));
+        if (step === "fix" && part !== "none") parts[part]--;
+        if (step === "rename") state.file = pick(names);
+        if (step === "theme") state.theme = pick(["", "file", "group"]);
+        if (step === "above") state.above++;
+        steps.push(`${step} ${step === "fix" ? part : step === "rename" ? state.file : state.theme}`);
+      }
+      save(files());
+      const what = `R14-gate-90 round ${round} ${JSON.stringify({ steps, parts, state })}`;
+      const [count, text] = gate();
+      assert.equal(count, 0, `${what}: ${text}`);
+      const more = pick(Object.keys(parts).filter((p) => parts[p] < most[p]));
+      if (!more) continue;
+      accept();
+      parts[more]++;
+      seen[more] = (seen[more] ?? 0) + 1;
+      save(files());
+      const [added, addedText] = gate();
+      assert.ok(added > 0, `${what}: one more of ${more}: ${addedText}`);
+    }
+    assert.equal(Object.keys(seen).length, 10, `R14-gate-90 control: ${JSON.stringify(seen)}`);
+  } finally {
+    if (isTodaySet === undefined) delete process.env.DSAF_TEST_TODAY;
+    else process.env.DSAF_TEST_TODAY = isTodaySet;
+  }
+}
+
+/**
  * R14-gate-83: what became of an accepted finding on the base branch is no reason to accept one that the change adds. A row:
  * the accepted code, the base branch since, the change, and how many new findings of the change gate; null: no commit there.
  */
@@ -4607,6 +4822,7 @@ function selfTestBaselineAtBase({ root, run, put, runAuditPipeline }) {
   const waived = (n) => `/* dsaf-ignore dsaf/hardcoded-color -- legacy partner colour kept until the contract ends */\n${color(n)}`;
   const ring = (...names) => `${names.map((n) => `.${n}:focus`).join(", ")} { outline: none; }\n`;
   const token = (...names) => `${JSON.stringify({ g: { $type: "color", ok: { $value: "#000000" }, ...Object.fromEntries(names.map((n) => [n, { $value: "#12" }])) } }, null, 2)}\n`;
+  const pair = (text) => `${JSON.stringify({ color: { $type: "color", text: { $value: text }, bg: { $value: text === "#ffffff" ? "#000000" : "#888888" } } }, null, 2)}\n`;
   const central = { waivers: [{ rule: "dsaf/hardcoded-color", files: ["src/x.css"], reason: "legacy partner colour kept until the contract ends", owner: "design" }] };
   // R14-gate-86: declarations behind a `${mixin}`, which an entry of `former` has together with it.
   const mixed = (...names) => names.map((n) => `export const ${n} = styled.a\`\n  &:focus {\n    ${n === n.toLowerCase() ? "" : "${size}\n    "}outline: none;\n  }\n\`;\n`).join("") || "export {};\n";
@@ -4644,6 +4860,11 @@ function selfTestBaselineAtBase({ root, run, put, runAuditPipeline }) {
     ["a former hash, moved by the change, and copied", tsx(mixed("A")), null, tsx(mixed(), mixed("A", "B")), 1, { former: true }],
     ["a former hash, written again by the change, and then copied", tsx(mixed("A")), null, tsx(mixed("B", "A")), 1, { former: true, writeFor: tsx(mixed("A")) }],
     ["a former hash, moved by the change, and another one fixed", tsx(mixed("A")), tsx(mixed("b", "A")), tsx(mixed(), mixed("A")), 0, { former: true }],
+    // R14-gate-87: the theme that a file is named for.
+    ["a token file is called dark", { "t/x.tokens.json": pair("#777777") }, null, { "t/dark.tokens.json": pair("#777777") }, 0],
+    ["a dark theme comes", { "t/x.tokens.json": pair("#777777") }, null, { "t/x.tokens.json": pair("#777777"), "t/dark.tokens.json": pair("#ffffff") }, 0],
+    ["called light there, and a dark theme comes", { "t/x.tokens.json": pair("#777777") }, { "t/light.tokens.json": pair("#777777") }, { "t/light.tokens.json": pair("#777777"), "t/dark.tokens.json": pair("#ffffff") }, 0],
+    ["called light there, and a bad dark theme comes", { "t/x.tokens.json": pair("#777777") }, { "t/light.tokens.json": pair("#777777") }, { "t/light.tokens.json": pair("#777777"), "t/dark.tokens.json": pair("#878787") }, 1],
   ];
   for (const [i, [name, before, there, after, expected, how = {}]] of rows.entries()) {
     const dir = join(root, `at-base-${i}`);
@@ -4687,42 +4908,102 @@ function selfTestBaselineAtBase({ root, run, put, runAuditPipeline }) {
   }
 
   // R14-gate-84: a package has files of the same names as the directory above. `write` records which one a baseline is for; one
-  // of an earlier release has to lie in its package, or to have more files that only the package has.
+  // of an earlier release has to lie in its package, or to have more files that only the package has. R14-gate-89: the message
+  // names commands that work, and a package that was copied or renamed together with its baseline needs none.
   const dir = join(root, "same-file");
   put(dir, { "package.json": "{}", "src/index.css": color("a"), "packages/a/src/index.css": color("b"), "packages/b/src/index.css": color("c") });
   assert.equal(spawnSync("git", ["init", "-q", dir]).status, 0);
-  const [ofRoot, ofA] = [join(dir, ".dsaf/baseline.json"), join(dir, ".dsaf/a.json")];
+  const [ofRoot, ofA, ofAll] = ["baseline", "a", "all"].map((name) => join(dir, `.dsaf/${name}.json`));
   const packageA = join(dir, "packages/a");
   assert.equal(run("audit-diff.mjs", "write", dir, "--scope", "src", "--out", ofRoot).status, 0);
   assert.equal(run("audit-diff.mjs", "write", packageA, "--out", ofA).status, 0);
+  assert.equal(run("audit-diff.mjs", "write", dir, "--out", ofAll).status, 0);
   assert.deepEqual([ofRoot, ofA].map((f) => JSON.parse(readFileSync(f, "utf8")).root), [".", "packages/a"], "R14-gate-84: the directory is recorded");
   const older = (file, to) => {
     const { root: _, ...doc } = JSON.parse(readFileSync(file, "utf8"));
     put(dir, { [to]: JSON.stringify(doc) });
     return join(dir, to);
   };
+  const cli = (cwd, ...args) => {
+    const res = spawnSync(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), "../../bin/dsaf.mjs"), ...args], { cwd, encoding: "utf8" });
+    return { status: res.status, text: `${res.stdout}${res.stderr}` };
+  };
+  const gated = ["--scope-new", "--fail-on-new", "--fail-on", "none"];
   const gate = (target, file) => {
-    const res = run("audit-pipeline.mjs", target, "--finding-baseline", file, "--scope-new", "--fail-on-new", "--fail-on", "none");
+    const res = cli(dir, "check", target, "--finding-baseline", file, ...gated);
     return [res.status, /The baseline is not for[^\n]*/.exec(res.text)?.[0] ?? ""];
   };
+  /** Does what the message says, each way on the state from before, and expects that the gate passes then. */
+  const follow = (name, target, file, text) => {
+    const ways = text.slice(text.indexOf("To have one for it, ") + 20).replace(/\.$/, "").split("; or ");
+    for (const cwd of [dir, target]) {
+      const saved = `${dir}-saved`;
+      cpSync(dir, saved, { recursive: true });
+      const there = cwd === dir ? ways : cli(cwd, "check", ".", "--finding-baseline", file, ...gated).text.match(/To have one for it, (.*)\.\n/)[1].split("; or ");
+      assert.equal(there.length, ways.length, `R14-gate-89 ${name}`);
+      for (const way of there) {
+        let used = join(target, ".dsaf/baseline.json");
+        const moved = /(?:move|move it) (\S+)?(?: ?to) (\S+)/.exec(way);
+        if (/^if it was written/.test(way)) (mkdirSync(dirname(resolve(cwd, moved[2])), { recursive: true }), renameSync(file, resolve(cwd, moved[2])));
+        else if (moved) (mkdirSync(dirname(resolve(cwd, moved[2])), { recursive: true }), renameSync(resolve(cwd, moved[1]), resolve(cwd, moved[2])));
+        const gone = /^delete (\S+)/.exec(way);
+        if (gone) rmSync(resolve(cwd, gone[1]));
+        const own = /'--finding-baseline (\S+)'/.exec(way);
+        if (own) used = resolve(cwd, own[1]);
+        const command = /'dsaf ([^']+)'/.exec(way)?.[1].split(" ");
+        assert.ok(command || own || moved, `R14-gate-89 ${name}: ${way}`);
+        const res = command && cli(cwd, ...command, ...(command[0] === "audit" ? gated : []));
+        // Only `ofAll` has the finding of the package as one of the root.
+        if (command) assert.ok(res.status === 0 || (file !== ofAll && command[0] === "audit" && res.status === 1), `R14-gate-89 ${name}: ${way}: ${res.text.slice(-600)}`);
+        const after = command?.[0] === "audit" ? [0] : gate(target, used);
+        const isPart = used === ofRoot || (/^if it was written/.test(way) && !/the package's/.test(name)); // it has not all findings
+        assert.ok(after[0] === 0 || (isPart && after[0] === 1), `R14-gate-89 ${name}: ${way}: ${after[1]}`);
+        rmSync(dir, { recursive: true, force: true });
+        cpSync(saved, dir, { recursive: true });
+      }
+      rmSync(saved, { recursive: true, force: true });
+    }
+  };
+  const packageB = join(dir, "packages/b");
   for (const [name, target, file, status, why = /^$/] of [
-    ["the root's, for a package", packageA, ofRoot, 2, /directory packages\/a: it was written for the root of the repository\. Run the audit there with '--scope packages\/a'/],
+    ["the root's, for a package", packageA, ofRoot, 2, /directory packages\/a: it was written for the root of the repository\./],
+    ["the whole root's, for a package", packageA, ofAll, 2, /directory packages\/a: it was written for the root of the repository\./],
     ["the package's, for itself", packageA, ofA, 0],
-    ["the package's, for another one", join(dir, "packages/b"), ofA, 2, /directory packages\/b: it was written for the directory packages\/a/],
-    ["the package's, for the root", dir, ofA, 2, /the root of the repository: it was written for the directory packages\/a/],
+    ["the package's, for another one", packageB, ofA, 2, /directory packages\/b: it was written for the directory packages\/a\./],
+    ["the package's, for the root", dir, ofA, 2, /the root of the repository: it was written for the directory packages\/a\./],
     ["the root's, of an earlier release", packageA, older(ofRoot, ".dsaf/old.json"), 2, /does not say so, and its entries fit the directory above as well/],
+    ["the package's, of an earlier release", packageA, older(ofA, ".dsaf/old-a.json"), 2, /does not say so/],
     ["the package's, of an earlier release, in the package", packageA, older(ofA, "packages/a/.dsaf/baseline.json"), 0],
+    ["another one, for a package that has its own", packageA, ofRoot, 2, /use its own baseline, with '--finding-baseline packages\/a\/\.dsaf\/baseline\.json'/],
   ]) {
     const [got, text] = gate(target, file);
     assert.equal(got, status, `R14-gate-84 ${name}: ${text}`);
     assert.match(text, why, `R14-gate-84 ${name}`);
+    if (status === 2) follow(name, target, file, text);
   }
   for (const command of ["prune", "write"]) {
     const res = run("audit-diff.mjs", command, packageA, command === "prune" ? "--finding-baseline" : "--out", ofRoot);
     assert.equal(res.status, 2, `R14-gate-84 ${command}: ${res.text}`);
   }
-  renameSync(packageA, join(dir, "packages/z"));
-  assert.equal(gate(join(dir, "packages/z"), join(dir, "packages/z/.dsaf/baseline.json"))[0], 0, "R14-gate-84: a renamed package with its baseline");
+  // A package goes to another place as a whole. What is added there is new, and `write` records the place.
+  rmSync(join(packageA, ".dsaf"), { recursive: true, force: true });
+  assert.equal(cli(dir, "baseline", "write", "packages/a").status, 0);
+  const place = (name) => JSON.parse(readFileSync(join(dir, name, ".dsaf/baseline.json"), "utf8")).root;
+  for (const [name, go] of [["packages/copy", cpSync], ["renamed", renameSync]]) {
+    go(packageA, join(dir, name), ...(go === cpSync ? [{ recursive: true }] : []));
+    const file = join(dir, name, ".dsaf/baseline.json");
+    assert.deepEqual([place(name), gate(join(dir, name), file)[0]], ["packages/a", 0], `R14-gate-89: ${name}`);
+    writeFileSync(join(dir, name, "src/more.css"), color("c"));
+    assert.equal(gate(join(dir, name), file)[0], 1, `R14-gate-89: ${name}, and one more`);
+    rmSync(join(dir, name, "src/more.css"));
+    assert.equal(cli(dir, "baseline", "write", name).status, 0, `R14-gate-89: write in ${name}`);
+    assert.equal(place(name), name, "R14-gate-89: the new place");
+  }
+  // The baseline of the root in the place of the one of a package, and the other way round.
+  put(dir, { "packages/b/.dsaf/baseline.json": JSON.stringify({ ...JSON.parse(readFileSync(ofRoot, "utf8")), entries: [{ ruleId: "dsaf/hardcoded-color", tier: "reflex", file: "packages/b/src/index.css", snippetHash: "s:0", occurrence: 0 }] }) });
+  const [status, text] = gate(packageB, join(packageB, ".dsaf/baseline.json"));
+  assert.deepEqual([status, /entry for packages\/b\/src\/index\.css/.test(text)], [2, true], `R14-gate-89: ${text}`);
+  follow("the root's, in a package", packageB, join(packageB, ".dsaf/baseline.json"), text);
 }
 
 /** R14-gate-80: one more thing goes bad inside a finding that the baseline accepted. */
@@ -4909,7 +5190,7 @@ function selfTestBaselineLeft({ root, run, project, put, color, filler, inkToken
   assert.equal(siteGate(site, ownBase).status, 0, "R14-gate-77: none of the names is left");
   const stopped = siteGate(site, movedBase);
   assert.equal(stopped.status, 2, "R14-gate-77: kept elsewhere, and every entry fits the directory above");
-  assert.match(stopped.text, /'dsaf audit \. --scope site'.*keep it there, as site\/\.dsaf\/baseline\.json/, "R14-gate-77: two ways out");
+  assert.match(stopped.text, /use its own baseline, with '--finding-baseline \S*site\/\.dsaf\/baseline\.json'; or run 'dsaf audit \S+ --scope site --finding-baseline \S+site-baseline\.json'/, "R14-gate-77: two ways out");
   writeFileSync(movedBase, JSON.stringify({ ...unrecorded, root: recorded }));
   assert.equal(siteGate(site, movedBase).status, 0, "R14-gate-77: kept elsewhere, and the baseline says that it is for the package");
   for (const command of [["prune", site, "--finding-baseline", ownBase], ["write", site, "--out", ownBase]]) {
