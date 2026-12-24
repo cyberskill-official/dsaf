@@ -436,10 +436,10 @@ export const MCP_TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         target: { type: "string", description: "Target directory or file path." },
-        rule: { type: "array", items: { type: "string" }, description: "Optional Floor rule identifier filter." },
+        rule: { type: "array", items: { type: "string" }, description: "Plan only these rules. Hardcoded colors are replaced with their token only when [\"hardcoded-color\"] or [\"named-color\"] is given; without it they are listed in manualSkipped with the token to write." },
         maxFiles: { type: "integer", minimum: 1, description: "Optional maximum files budget." },
         ignoreProtected: { type: "boolean", description: "Include protectedFiles in preview." },
-        allowNear: { type: "boolean", description: "Also plan near token matches for hardcoded colors (like `dsaf fix --allow-near`); they change the rendered color slightly. Default false: near matches are listed in manualSkipped." },
+        allowNear: { type: "boolean", description: "With rule [\"hardcoded-color\"], also plan near token matches (like `dsaf fix --allow-near`); they change the rendered color slightly. Default false: near matches are listed in manualSkipped." },
         lang: { type: "string", description: "BCP 47 language of the pages, such as en or pt-BR (like `dsaf fix --lang`): plans a missing <html lang>. Without it that finding is listed in manualSkipped." },
         dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
         profile: { type: "string", enum: ["wcag22-aa", "wcag21-aa", "design-system", "strict"], description: "Gate profile." },

@@ -45,6 +45,8 @@ import { boundary } from "./a11y-boundary.mjs";
 import { assignedTable, docsTable, fieldTable, given, takenBeyondTable } from "./a11y-given.mjs";
 import { cases as a11yTable } from "./a11y-table.mjs";
 import "./baseline-scope.mjs";
+import { PUBLISHED, docsTables, publishedPairs } from "./contrast-pairs.mjs";
+import { docsTable as fixTable, wrongStatements } from "./fix-table.mjs";
 
 process.env.DSAF_PROFILE = "strict";
 process.env.DSAF_TEST_TODAY = "2026-06-15";
@@ -224,6 +226,30 @@ test("a11y-given.mjs: the forms in the code are the table of docs/concepts.md, a
   assert.ok(given.length > 4000);
   assert.deepEqual(wrongCases(given), []);
 });
+
+test("contrast-pairs.mjs: the data in the code are the tables of docs/design-system-auditing.md", () => {
+  const docs = readFileSync(join(HERE, "../../docs/design-system-auditing.md"), "utf8");
+  for (const table of docsTables()) {
+    const from = docs.indexOf(table.slice(0, table.indexOf("\n")));
+    assert.equal(docs.slice(from, docs.indexOf("\n\n", from)), table, "node tests/rules/contrast-pairs.mjs prints the tables");
+  }
+});
+
+test("fix-table.mjs: each statement of the table of fixes in docs/getting-started.md holds", () => {
+  const docs = readFileSync(join(HERE, "../../docs/getting-started.md"), "utf8");
+  const from = docs.indexOf("| Rule | Patched | Listed as manual |");
+  assert.equal(docs.slice(from, docs.indexOf("\n\n", from)), fixTable(), "node tests/rules/fix-table.mjs prints the table");
+  assert.deepEqual(wrongStatements(), []);
+});
+
+for (const set of PUBLISHED) {
+  test(`contrast-pairs.mjs: ${set.system}`, () => {
+    const [equal, want] = publishedPairs(set, true);
+    assert.deepEqual(equal, want, "with one color for all tokens each pair fails");
+    const [real, failing] = publishedPairs(set, false);
+    assert.deepEqual(real, failing, "with the published values");
+  });
+}
 
 test("a11y-given.mjs: nothing that the table does not have excuses a missing thing", () => {
   const scripts = join(HERE, "../../skill/scripts");

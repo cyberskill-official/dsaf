@@ -15,6 +15,7 @@ import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHas
 import { COLOR_PROPERTIES, findBalancedCssParenEnd, LIBRARY_VAR_RE, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
 import { colorKit } from "./lib/color-kit.mjs";
+import { contrastPairTest, isPageFill, nameWords } from "./lib/contrast-pairs.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
   cvdIndistinctMessage,
@@ -4067,122 +4068,6 @@ function resolveColorRgba(val, byPath, stack = [], mode = null, hitRef = null, b
   return null;
 }
 
-// dsaf/dtcg-contrast-fail gates a text/surface pair only with evidence that the two are used together; that both exist
-// ("text.primary" and "bg.danger") is none. Words that may stand before a text role in the name of text for the page
-// ("link.text", "muted-foreground"); any other word there names what the text belongs to ("tooltip.text").
-const TEXT_ROLE_WORD_RE = /^(?:text|fg|foreground|ink|title|heading|subtitle|caption|copy)$/;
-const PAGE_TEXT_WORDS = new Set(
-  ("default base main neutral body paragraph label content primary secondary tertiary quaternary muted subtle subtlest subdued weak faint strong emphasis " +
-    "link links hover visited accent brand danger error critical destructive warning warn success positive negative info notice help helper hint placeholder").split(" ")
-);
-// Words that tie text to another surface than the page wherever they stand ("text.tooltip", "text.white", "text.selected").
-const OTHER_SURFACE_TEXT_RE = /^(?:inverse|inversed|inverted|contrast|knockout|white|light|dark|selected)$/;
-// The page and its plain surfaces: every other word in a surface name ("primary", "danger", "muted") is a fill of its own.
-const PAGE_SURFACE_WORDS = new Set(
-  ("bg background surface canvas card panel default base main page body app root screen site content paper " +
-    "raised sunken elevated elevation overlay container lowest lower low high higher highest variant dim bright").split(" ")
-);
-// Words that name one component: a text and a surface sharing one ("text.tooltip" on "bg.tooltip") belong together.
-const COMPONENT_WORD_RE =
-  /^(?:button|btn|badge|toast|tooltip|popover|dialog|modal|drawer|chip|pill|tag|input|field|select|tab|tabs|menu|dropdown|table|row|nav|navbar|navigation|sidebar|header|footer|banner|alert|callout|code|terminal|hero|avatar|switch|checkbox|radio|slider|progress|calendar|card|panel)$/;
-const NAMESPACE_WORDS = new Set(
-  "color colors colour colours semantic semantics theme themes token tokens sys system alias aliases core global ui ds ref foundation foundations".split(" ")
-);
-/** The words of a color name. A number belongs to the word before it: "accent-1", "accent.1" and "accent1" are "accent:1". */
-const numberedNameWords = (path) => {
-  const words = [];
-  for (const w of splitCamelDtcg(path).split(/[^a-z0-9]+/).filter(Boolean)) {
-    const [, word, digits] = /^(.*?)(\d*)$/.exec(w);
-    if (word) words.push(word);
-    if (digits && words.length > 0) words[words.length - 1] += `:${Number(digits)}`;
-  }
-  return words;
-};
-const withoutNumbers = (name) => name.replace(/:[^ ]*/g, "");
-const colorNameWords = (path) => numberedNameWords(path).map(withoutNumbers);
-/** False when both names, equal apart from numbers, have a number at the same place and it differs: "accent:1" and "accent:2". */
-const numbersAgree = (a, b) => {
-  const other = b.split(" ");
-  return a.split(" ").every((w, i) => w === other[i] || !w.includes(":") || !other[i].includes(":"));
-};
-
-const STATUS_FILL_RE = /^(?:primary|secondary|accent|brand|danger|error|critical|destructive|warning|warn|success|positive|negative|info|notice)$/;
-const FILL_WORDS = new Set(["bg", "background", "surface", "fill"]);
-
-/**
- * True when the names of `fg` and `bg` say they are drawn together without an `on-<role>` name: the same prefix or the
- * same component on both sides, or text for the page on the page or one of its plain surfaces. `namedColors` holds the
- * names of all colours, so that "primary-foreground" next to a "primary" colour is read as text on `primary`.
- */
-function isNamedContrastPair(fgPath, bgPath, namedColors) {
-  const [fgNumbered, bgNumbered] = [fgPath, bgPath].map(numberedNameWords);
-  let [fg, bg] = [fgNumbered, bgNumbered].map((words) => words.map(withoutNumbers));
-  const owner = /^(?:foreground|fg)$/.test(fg.at(-1)) ? fg.slice(0, -1) : [];
-  const ownsSurface = owner.length > 0 && owner.at(-1) !== "muted" && namedColors.has(owner.join(" "));
-  let shared = 0;
-  while (shared < fg.length - 1 && shared < bg.length - 1 && fg[shared] === bg[shared]) {
-    // "section-1.text" is not drawn on "section-2.bg".
-    if (!numbersAgree(fgNumbered[shared], bgNumbered[shared])) return false;
-    shared++;
-  }
-  // Bootstrap: "danger-text-emphasis" is the text of "danger-bg-subtle".
-  if (shared > 0 && STATUS_FILL_RE.test(fg[shared - 1]) && TEXT_ROLE_WORD_RE.test(fg[shared]) && FILL_WORDS.has(bg[shared])) return true;
-  fg = fg.slice(shared).filter((w) => !NAMESPACE_WORDS.has(w));
-  bg = bg.slice(shared).filter((w) => !NAMESPACE_WORDS.has(w));
-  if (ownsSurface && fg.length > 1) return false;
-  const isInBoth = (w) => bgNumbered.slice(shared).some((b) => withoutNumbers(b) === withoutNumbers(w) && numbersAgree(w, b));
-  const inBoth = new Set(fgNumbered.slice(shared).filter(isInBoth).map(withoutNumbers).filter((w) => OTHER_SURFACE_TEXT_RE.test(w) || COMPONENT_WORD_RE.test(w)));
-  if (bg.some((w) => !inBoth.has(w) && !PAGE_SURFACE_WORDS.has(w))) return false;
-  const roleAt = fg.findIndex((w) => TEXT_ROLE_WORD_RE.test(w));
-  return fg.every((w, i) => inBoth.has(w) || (i < roleAt ? PAGE_TEXT_WORDS.has(w) : !OTHER_SURFACE_TEXT_RE.test(w) && !COMPONENT_WORD_RE.test(w)));
-}
-
-const FILL_SUFFIXES = new Set([...FILL_WORDS, "default", "base", "main", "solid", "rest"]);
-const STATE_WORD_RE = /^(?:hover|active|pressed|focus)$/;
-/** A color name without its state, and the state: "button bg hover" and "button hover bg" are "button bg" and "hover". */
-const splitState = (name) => {
-  const words = name.split(" ").filter((w) => !/^(?:default|rest)$/.test(w));
-  return [words.filter((w) => !STATE_WORD_RE.test(w)).join(" "), words.filter((w) => STATE_WORD_RE.test(w)).join(" ")];
-};
-const TIER_WORDS = new Set("primary secondary tertiary quaternary default base muted subtle strong emphasis".split(" "));
-const ownNameWords = (path) => {
-  const words = numberedNameWords(path);
-  const from = words.findIndex((w) => !NAMESPACE_WORDS.has(w));
-  return from > 0 ? words.slice(from) : words;
-};
-/** The names a fill goes by, with how it says so: "card", "card.DEFAULT" and "palette.card.main" are exactly "card", "background.card" is prefixed, "card-bg" suffixed. */
-function namesOfFill(path) {
-  const words = ownNameWords(path);
-  const names = new Map([[words.join(" "), "exact"]]);
-  const [first, last] = [words[0], words.at(-1)].map(withoutNumbers);
-  if (words.length > 1 && FILL_WORDS.has(first)) names.set(words.slice(1).join(" "), "prefixed");
-  if (words.length > 1 && FILL_SUFFIXES.has(last)) names.set(words.slice(0, -1).join(" "), FILL_WORDS.has(last) ? "suffixed" : "exact");
-  return names;
-}
-/** The names of the fills that a text says it belongs to, best first: "card-foreground", "cardFg", "on-card" and "card.contrastText" name "card", "card-color" and "card-text-hover" name "card-bg" and "card-bg-hover". */
-function ownersOfText(path) {
-  // The number of "button.text-2" counts the texts, not the buttons.
-  const words = ownNameWords(path).map((w) => (/^(?:on|text|fg|foreground|color|content|contrast|variant):/.test(w) ? withoutNumbers(w) : w));
-  const on = words.lastIndexOf("on");
-  if (on !== -1 && on < words.length - 1) {
-    const owner = [...words.slice(0, on).filter((w) => !TEXT_ROLE_WORD_RE.test(w)), ...words.slice(on + 1)];
-    // Material's "on-primary-fixed-variant" is a second text on "primary-fixed".
-    return [owner.join(" "), ...(owner.length > 1 && owner.at(-1) === "variant" ? [owner.slice(0, -1).join(" ")] : [])];
-  }
-  const owners = [];
-  const at = words.findLastIndex((w, i) => i > 0 && /^(?:text|fg|foreground|color)$/.test(w) && !(w === "color" && words[i - 1] === "fg"));
-  if (at !== -1 && (words.slice(at + 1).every((w) => STATE_WORD_RE.test(w)) || words[at] === "color" || COMPONENT_WORD_RE.test(withoutNumbers(words[at - 1])))) {
-    owners.push(...["bg", "background"].map((w) => words.with(at, w).join(" ")));
-  }
-  const m = /^(.+?) (foreground|fg|content|contrast text|contrast|text)$/.exec(words.join(" "));
-  // "danger-text" next to "danger" is as often danger-colored text for the page; "badge-text" and "surface-2-text" are not.
-  const last = withoutNumbers(m?.[1].split(" ").at(-1) ?? "");
-  if (m && (m[2] !== "text" || COMPONENT_WORD_RE.test(last) || /^(?:bg|background|surface)$/.test(last))) owners.push(m[1]);
-  // Radix: step 9 is the solid fill that "accent-contrast" is made for.
-  if (m?.[2] === "contrast") owners.push(`${m[1]}:9`);
-  return owners;
-}
-
 /** The surfaces (or texts) a token declares it is drawn with: `"$extensions": { "world.cyberskill.dsaf": { "contrastWith": ["{color.bg.primary}"] } }`. */
 function declaredContrastTargets(tok) {
   const ext = tok?.rawExtensions?.["world.cyberskill.dsaf"];
@@ -4246,34 +4131,12 @@ export function analyzeDtcgModesAndContrast(source) {
     }
     return normPath;
   };
-  const extractEffectiveCompSlug = (rolePath, knownSlugs = null) => {
-    const direct = extractCompSlug(rolePath);
-    if (direct) return direct;
-    if (!knownSlugs || knownSlugs.size === 0) return null;
-    const rawSegs = String(rolePath || "").split(".").filter(Boolean);
-    let start = 0;
-    while (start < rawSegs.length && GENERIC_COMP_NS_RE.test(rawSegs[start])) start++;
-    const segs = rawSegs.slice(start);
-    if (segs.length < 2) return null;
-    for (let k = segs.length - 1; k >= 1; k--) {
-      const cand = segs.slice(0, k).join(".").toLowerCase();
-      if (knownSlugs.has(cand)) return cand;
-    }
-    return null;
-  };
-  // "card-color" next to "card-bg" (Bootstrap, Carbon), "success-content" or "accent-contrast" next to the fill it names.
-  const fillNames = new Set(tokens.map((t) => ownNameWords(t.path).join(" ")));
-  const isTextByItsFill = (p) => {
-    const words = ownNameWords(p).map(withoutNumbers);
-    return /^(?:.+ color(?: .+)?|.+ (?:content|contrast))$/.test(words.join(" ")) && !FILL_WORDS.has(words[0]) && ownersOfText(p).some((o) => fillNames.has(o));
-  };
-  const isTextByName = (p) => {
-    const roleSlice = stripCompSlug(splitCamel(p));
-    return fgBaseRe.test(roleSlice) || onRoleRe.test(roleSlice);
-  };
   const fgPathMemo = new Map();
   const isFgPath = (p) => {
-    if (!fgPathMemo.has(p)) fgPathMemo.set(p, isTextByName(p) || isTextByItsFill(p));
+    if (!fgPathMemo.has(p)) {
+      const roleSlice = stripCompSlug(splitCamel(p));
+      fgPathMemo.set(p, fgBaseRe.test(roleSlice) || onRoleRe.test(roleSlice));
+    }
     return fgPathMemo.get(p);
   };
 
@@ -4521,9 +4384,7 @@ export function analyzeDtcgModesAndContrast(source) {
   const isNonFillPath = (p) => nonFillRe.test(stripCompSlug(splitCamel(p)));
   const primitiveNamespaceRe = /(?:^|\.)(?:primitives?|palettes?|raw|scales?)(?:\.|$)/i;
   const numericScaleStepRe = /(?:^|[._-])(?:25|50|75|[1-9]00|950)(?:$|[._-])/;
-  const subRoleRe = /(?:^|[._-])(container|fixed|subtle|soft|muted|tint|wash|lighter|darker|light|dark)(?=$|[._-])/gi;
   const stripModePath = (entry) => splitCamel(entry.roleBasePath ?? entry.path);
-  const sameStrSet = (a, b) => a.size === b.size && [...a].every((x) => b.has(x));
   const modeFlags = new Map();
   for (const mName of ["default", "light", "dark", ...sortedCustomColorModes]) {
     const modeCols = resolvedColors.filter((c) => {
@@ -4531,54 +4392,6 @@ export function analyzeDtcgModesAndContrast(source) {
       const np = splitCamel(c.path);
       return !primitiveNamespaceRe.test(c.path) && !numericScaleStepRe.test(np);
     });
-    const compFgs = new Set();
-    const compBgs = new Set();
-    const nonSurfaceBgs = [];
-    const dedicatedOnSpecs = [];
-    const roleHasNonSurfaceBg = new Set();
-    for (const c of modeCols) {
-      if (isFgPath(c.path) || isNonFillPath(c.path)) continue;
-      const np = splitCamel(c.path);
-      if (bgRe.test(np)) continue;
-      const rp = stripModePath(c);
-      nonSurfaceBgs.push({
-        rolePath: rp,
-        subRoles: [...rp.matchAll(subRoleRe)].map((mm) => mm[1].toLowerCase()),
-      });
-    }
-    for (const c of modeCols) {
-      const rp = stripModePath(c);
-      const comp = extractCompSlug(rp);
-      if (isFgPath(c.path)) {
-        if (comp) compFgs.add(comp);
-        const onM = onRoleRe.exec(splitCamel(c.path));
-        const rawRole = onM ? (onM[1] || onM[2]).replace(/_/g, "-") : null;
-        if (rawRole && !/^(?:surface|background|bg|canvas|light|dark|inverse|inversed)$/.test(rawRole)) {
-          const escRole = rawRole.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/-/g, "[._-]");
-          const roleRe = new RegExp(`(?:^|[._-])${escRole}(?:$|[._-])`, "i");
-          const subRoles = new Set([...rawRole.matchAll(subRoleRe)].map((mm) => mm[1].toLowerCase()));
-          const hasNonSurfaceMatch =
-            !bgRe.test(rawRole) &&
-            nonSurfaceBgs.some((bgEntry) => roleRe.test(bgEntry.rolePath) && bgEntry.subRoles.every((sr) => subRoles.has(sr)));
-          const roleKey = `${rawRole}|${[...subRoles].sort().join(",")}`;
-          if (hasNonSurfaceMatch) roleHasNonSurfaceBg.add(roleKey);
-          dedicatedOnSpecs.push({
-            roleRe,
-            subRoles,
-            hasNonSurfaceMatch,
-          });
-        }
-      } else if (!isNonFillPath(c.path)) {
-        if (comp) compBgs.add(comp);
-      }
-    }
-    for (const c of modeCols) {
-      if (isFgPath(c.path) || isNonFillPath(c.path)) continue;
-      const effComp = extractEffectiveCompSlug(stripModePath(c), compFgs);
-      if (effComp) compBgs.add(effComp);
-    }
-    const compPaired = new Set([...compFgs].filter((x) => compBgs.has(x)));
-    const knownCompSlugs = new Set([...compFgs, ...compBgs]);
     modeFlags.set(mName, {
       hasExplicitDark: modeCols.some((c) => bgRe.test(splitCamel(c.path)) && /(?:^|[._-])dark(?:$|[._-])/.test(stripModePath(c))),
       hasExplicitLight: modeCols.some((c) => bgRe.test(splitCamel(c.path)) && /(?:^|[._-])light(?:$|[._-])/.test(stripModePath(c))),
@@ -4600,12 +4413,6 @@ export function analyzeDtcgModesAndContrast(source) {
         const rp = stripModePath(c);
         return isFgPath(c.path) && /(?:^|[._-])(?:light|on[-_]?light)(?:$|[._-])/.test(rp);
       }),
-      hasOnCard: modeCols.some((c) => isFgPath(c.path) && /(?:^|[._-])on[-_]?card(?:$|[._-])/.test(splitCamel(c.path))),
-      hasOnPanel: modeCols.some((c) => isFgPath(c.path) && /(?:^|[._-])on[-_]?panel(?:$|[._-])/.test(splitCamel(c.path))),
-      compPaired,
-      knownCompSlugs,
-      dedicatedOnSpecs,
-      roleHasNonSurfaceBg,
     });
   }
   const isSkeletonPath = (np) =>
@@ -4621,31 +4428,9 @@ export function analyzeDtcgModesAndContrast(source) {
   const pairs = [];
   const modeCounts = new Map();
   let contrastPairEvals = 0;
-  const namedColors = new Set(resolvedColors.map((c) => colorNameWords(c.roleBasePath ?? c.path).join(" ")));
-  const textOwners = new Set(resolvedColors.filter((c) => isFgPath(c.path)).flatMap((c) => ownersOfText(stripModePath(c)).map((o) => splitState(o).join("|"))));
-  // "button-text" is also the text of "button-bg-hover", unless that state has a text of its own ("button-text-hover").
-  const isOnStateOfItsFill = (fgRole, bgRole) => {
-    if (!/hover|active|pressed|focus/.test(bgRole)) return false;
-    const fills = [...namesOfFill(bgRole).keys()].map(splitState);
-    const hasOwnText = fills.some((fill) => textOwners.has(fill.join("|")));
-    const owners = ownersOfText(fgRole).map(splitState);
-    return fills.some(([fill, state]) => state && owners.some(([owner, ownState]) => owner === fill && (ownState ? ownState === state : !hasOwnText)));
-  };
-  // A pair nothing shows to be used is still measured, but marked `possible`: it never counts as a failure.
-  const hasPairEvidence = (fg, bg) => {
-    const onM = onRoleRe.exec(splitCamel(fg.path));
-    const onRole = onM ? (onM[1] || onM[2]).replace(/_/g, "-") : null;
-    if (onRole && !/^(?:surface|background|bg|canvas)$/.test(onRole)) return true;
-    const [fgRole, bgRole] = [stripModePath(fg), stripModePath(bg)];
-    if (!onRole && isTextByName(fg.path) && isOnStateOfItsFill(fgRole, bgRole)) return true;
-    // A component's text with a fill of its own ("btn-hover-color", "btn-hover-bg") is not drawn on the other fills.
-    if (!onRole && ownersOfText(fgRole).some((o) => COMPONENT_WORD_RE.test(withoutNumbers(o.split(" ")[0])) && exactFills.has(o))) return false;
-    if (onRole) return isNamedContrastPair("text", bgRole, namedColors);
-    // "success-color" is a text only because "success-bg" is its fill, so it counts on that fill and on no other.
-    if (!isTextByName(fg.path)) return false;
-    const comp = extractCompSlug(fgRole);
-    return Boolean(comp && extractCompSlug(bgRole) === comp) || isNamedContrastPair(fgRole, bgRole, namedColors);
-  };
+  // Names that say that they are used together; any other pair is still measured, but marked `possible`: it never counts as a failure.
+  const pairTests = new Map([...resolvedByMode].map(([mode, colors]) => [mode, contrastPairTest(colors.map(stripModePath))]));
+  const isUsedPair = (fg, bg) => pairTests.get(fg.mode).reason(stripModePath(fg), stripModePath(bg)) !== null;
   const addPair = (fg, bg, evidence) => {
     const mCount = modeCounts.get(fg.mode) || 0;
     if (mCount >= 5000) return;
@@ -4660,127 +4445,51 @@ export function analyzeDtcgModesAndContrast(source) {
     wcagPassAA: wcagRatio >= 4.5,
     ...(evidence ? {} : { possible: true }),
   });
-  const fillNameForms = resolvedColors.filter((c) => !isFgPath(c.path)).flatMap((c) => [...namesOfFill(c.roleBasePath ?? c.path)]);
-  const allFills = new Set(fillNameForms.map(([name]) => name));
-  const exactFills = new Set(fillNameForms.filter(([, form]) => form === "exact").map(([name]) => name));
-  /** Tests if a fill is the one that the name of a text with these `owners` belongs to. */
-  const ownFillTest = (owners) => {
-    const best = owners.find((o) => exactFills.has(o));
-    const names = new Set(best ? [best] : owners.filter((o) => allFills.has(o)));
-    // "background.primary" is as often the first page background as the fill "primary".
-    return (bg) =>
-      [...namesOfFill(bg.roleBasePath ?? bg.path)].some(
-        ([name, form]) => names.has(name) && (form === "prefixed" ? !TIER_WORDS.has(withoutNumbers(name.split(" ").at(-1))) : form === "exact" || !best)
-      );
+  const passesPolarityGuards = (fgEntry, bgEntry, mFlags) => {
+    const fgNorm = splitCamel(fgEntry.path);
+    const bgNorm = splitCamel(bgEntry.path);
+    const fgRp = stripModePath(fgEntry);
+    const bgRp = stripModePath(bgEntry);
+    const fgInverse = inverseSegRe.test(fgNorm);
+    const bgInverse = inverseSegRe.test(bgNorm);
+    if (fgInverse !== bgInverse) return false;
+    const fgHasDark = /(?:^|[._-])(?:dark|on[-_]?dark)(?:$|[._-])/.test(fgRp);
+    const fgHasLight = /(?:^|[._-])(?:light|on[-_]?light)(?:$|[._-])/.test(fgRp);
+    const bgHasDark = /(?:^|[._-])dark(?:$|[._-])/.test(bgRp);
+    const bgHasLight = /(?:^|[._-])light(?:$|[._-])/.test(bgRp);
+    if (bgHasDark && !fgHasDark && (mFlags.hasNonDarkBg || mFlags.hasDarkFg)) return false;
+    if (bgHasLight && fgHasDark) return false;
+    if (bgHasLight && !fgHasLight && bgEntry.mode === "dark" && (mFlags.hasNonLightBg || mFlags.hasLightFg)) return false;
+    if (fgHasDark && mFlags.hasExplicitDark && !bgHasDark) return false;
+    if (fgHasLight && mFlags.hasExplicitLight && !bgHasLight) return false;
+    return true;
+  };
+
+  /** A text and a surface that nothing shows to be used together, and nothing shows not to be. */
+  const isPossiblePair = (fg, bg) => {
+    const [fgName, bgName] = [fg, bg].map((c) => splitCamel(c.path));
+    if (isFgPath(bg.path) || !bgRe.test(bgName) || numericScaleStepRe.test(fgName) || numericScaleStepRe.test(bgName)) return false;
+    if ([fg, bg].some((c) => pairTests.get(fg.mode).isTaken(stripModePath(c)))) return false;
+    const [fgComp, bgComp] = [fg, bg].map((c) => extractCompSlug(stripModePath(c)));
+    if (fgComp && bgComp && fgComp !== bgComp) return false;
+    const onM = onRoleRe.exec(fgName);
+    const onRole = onM ? (onM[1] || onM[2]).replace(/_/g, "-") : null;
+    if (onRole && !/^(?:surface|background|bg|canvas|inverse|light|dark)$/.test(onRole) && !bgName.includes(onRole)) return false;
+    return passesPolarityGuards(fg, bg, modeFlags.get(fg.mode));
   };
   outerFgLoop: for (const fg of resolvedColors) {
-    if (!isFgPath(fg.path)) continue;
-    if (primitiveNamespaceRe.test(fg.path)) continue;
-    if ((fg.alpha ?? 1) <= 0) continue;
     const fgNormPath = splitCamel(fg.path);
+    if (primitiveNamespaceRe.test(fg.path) || isNonFillPath(fg.path) || (fg.alpha ?? 1) <= 0) continue;
     if (isSkeletonPath(fgNormPath) || isSyntaxPunctuationPath(fgNormPath)) continue;
     if (/(?:^|[._-])(?:disabled|inactive|transparent)(?:$|[._-])/.test(fgNormPath)) continue;
-    const fgRolePath = stripModePath(fg);
-    const fgComp = extractCompSlug(fgRolePath);
-    const isOwnFill = ownFillTest(ownersOfText(fg.roleBasePath ?? fg.path));
-    if (isNonFillPath(fg.path) || numericScaleStepRe.test(fgNormPath)) continue;
-    const onM = onRoleRe.exec(fgNormPath);
-    const onRoleRaw = onM ? (onM[1] || onM[2]).replace(/_/g, "-") : null;
-    const onSubRoles = new Set(
-      onRoleRaw ? [...onRoleRaw.matchAll(subRoleRe)].map((m) => m[1].toLowerCase()) : []
-    );
-    const fgInverse = inverseSegRe.test(fgNormPath) || Boolean(onRoleRaw && /(?:^|-)invers(?:e|ed)(?:$|-)/.test(onRoleRaw));
-    const fgHasDark = /(?:^|[._-])(?:dark|on[-_]?dark)(?:$|[._-])/.test(fgRolePath);
-    const fgHasLight = /(?:^|[._-])(?:light|on[-_]?light)(?:$|[._-])/.test(fgRolePath);
-    const mFlags = modeFlags.get(fg.mode) || {
-      hasExplicitDark: false,
-      hasExplicitLight: false,
-      hasNonDarkBg: false,
-      hasNonLightBg: false,
-      hasDarkFg: false,
-      hasLightFg: false,
-      hasOnCard: false,
-      hasOnPanel: false,
-      compPaired: new Set(),
-      dedicatedOnSpecs: [],
-      roleHasNonSurfaceBg: new Set(),
-    };
+    const isText = isFgPath(fg.path);
+    if (!isText && !pairTests.get(fg.mode).isText(stripModePath(fg))) continue;
     for (const bg of resolvedByMode.get(fg.mode) || []) {
       if (++contrastPairEvals > MAX_CONTRAST_PAIRS) break outerFgLoop;
-      if (fg.path === bg.path || isFgPath(bg.path)) continue;
-      if ((bg.alpha ?? 1) < 1) continue;
-      if (primitiveNamespaceRe.test(bg.path)) continue;
-      const bgNormPath = splitCamel(bg.path);
-      if (isNonFillPath(bg.path)) continue;
-      if (!numericScaleStepRe.test(bgNormPath) && isOwnFill(bg)) {
-        addPair(fg, bg, true);
-        continue;
-      }
-      if (numericScaleStepRe.test(bgNormPath)) {
-        const bgStepM = numericScaleStepRe.exec(bgNormPath);
-        if (!onRoleRaw || !bgStepM || !onRoleRaw.includes(bgStepM[0].replace(/^[._-]+|[._-]+$/g, ""))) continue;
-      }
-      const bgRolePath = stripModePath(bg);
-      const bgComp = extractEffectiveCompSlug(bgRolePath, mFlags.knownCompSlugs || mFlags.compPaired);
-      if (fgComp && bgComp && fgComp !== bgComp) continue;
-      if (fgComp && mFlags.compPaired.has(fgComp) && bgComp !== fgComp) continue;
-      if (!fgComp && bgComp && mFlags.compPaired.has(bgComp)) continue;
-      const bgInverse = inverseSegRe.test(bgNormPath);
-      if (fgInverse !== bgInverse && onRoleRaw !== "inverse") continue;
-      const bgHasDark = /(?:^|[._-])dark(?:$|[._-])/.test(bgRolePath);
-      const bgHasLight = /(?:^|[._-])light(?:$|[._-])/.test(bgRolePath);
-      const bgSubRoleSet = new Set([...bgRolePath.matchAll(subRoleRe)].map((m) => m[1].toLowerCase()));
-      const hasDedicatedBgFg = () =>
-        mFlags.dedicatedOnSpecs.some(
-          (spec) =>
-            !(spec.hasNonSurfaceMatch && bgRe.test(bgNormPath)) &&
-            spec.roleRe.test(bgRolePath) &&
-            sameStrSet(bgSubRoleSet, spec.subRoles)
-        );
-      if (onRoleRaw) {
-        if (/^(?:surface|background|bg|canvas)$/.test(onRoleRaw)) {
-          if (!bgRe.test(bgNormPath)) continue;
-          if (mFlags.hasOnCard && /(?:^|[._-])card(?:$|[._-])/.test(bgRolePath)) continue;
-          if (mFlags.hasOnPanel && /(?:^|[._-])panel(?:$|[._-])/.test(bgRolePath)) continue;
-          if (hasDedicatedBgFg()) continue;
-          if (bgHasDark && !fgHasDark && (mFlags.hasNonDarkBg || mFlags.hasDarkFg)) continue;
-          if (bgHasLight && fgHasDark) continue;
-          if (bgHasLight && !fgHasLight && bg.mode === "dark" && (mFlags.hasNonLightBg || mFlags.hasLightFg)) continue;
-        } else if (onRoleRaw === "light" || onRoleRaw === "dark") {
-          if (!bgRe.test(bgNormPath)) continue;
-          if (
-            onRoleRaw === "light" &&
-            (bgHasDark ||
-              (bg.mode === "dark" && !bgHasLight && !bg.isInvariant) ||
-              ((bg.mode === "default" || bg.isInvariant) && mFlags.hasExplicitLight && !bgHasLight))
-          ) {
-            continue;
-          }
-          if (
-            onRoleRaw === "dark" &&
-            (bgHasLight || ((bg.mode !== "dark" || bg.isInvariant) && !bgHasDark))
-          ) {
-            continue;
-          }
-        } else {
-          const escRole = onRoleRaw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/-/g, "[._-]");
-          const roleRe = new RegExp(`(?:^|[._-])${escRole}(?:$|[._-])`, "i");
-          if (!roleRe.test(bgRolePath)) continue;
-          const bgSubRoles = [...bgRolePath.matchAll(subRoleRe)].map((m) => m[1].toLowerCase());
-          if (bgSubRoles.some((sr) => !onSubRoles.has(sr))) continue;
-          const roleKey = `${onRoleRaw}|${[...onSubRoles].sort().join(",")}`;
-          if (!bgRe.test(onRoleRaw) && mFlags.roleHasNonSurfaceBg.has(roleKey) && bgRe.test(bgNormPath)) continue;
-        }
-      } else {
-        if (!bgRe.test(bgNormPath)) continue;
-        if (hasDedicatedBgFg()) continue;
-        if (bgHasDark && !fgHasDark && (mFlags.hasNonDarkBg || mFlags.hasDarkFg)) continue;
-        if (bgHasLight && fgHasDark) continue;
-        if (bgHasLight && !fgHasLight && bg.mode === "dark" && (mFlags.hasNonLightBg || mFlags.hasLightFg)) continue;
-        if (fgHasDark && mFlags.hasExplicitDark && !bgHasDark) continue;
-        if (fgHasLight && mFlags.hasExplicitLight && !bgHasLight) continue;
-      }
-      addPair(fg, bg, hasPairEvidence(fg, bg));
+      if (fg.path === bg.path || (bg.alpha ?? 1) < 1 || primitiveNamespaceRe.test(bg.path) || isNonFillPath(bg.path)) continue;
+      const isUsed = isUsedPair(fg, bg);
+      if (!isUsed && !(isText && isPossiblePair(fg, bg))) continue;
+      addPair(fg, bg, isUsed);
     }
   }
 
@@ -4830,26 +4539,6 @@ export function analyzeDtcgModesAndContrast(source) {
     const status = rawSem === "warn" ? "warning" : rawSem;
     return { kind: kindM ? kindM[1].toLowerCase() : null, status };
   };
-  const passesPolarityGuards = (fgEntry, bgEntry, mFlags) => {
-    const fgNorm = splitCamel(fgEntry.path);
-    const bgNorm = splitCamel(bgEntry.path);
-    const fgRp = stripModePath(fgEntry);
-    const bgRp = stripModePath(bgEntry);
-    const fgInverse = inverseSegRe.test(fgNorm);
-    const bgInverse = inverseSegRe.test(bgNorm);
-    if (fgInverse !== bgInverse) return false;
-    const fgHasDark = /(?:^|[._-])(?:dark|on[-_]?dark)(?:$|[._-])/.test(fgRp);
-    const fgHasLight = /(?:^|[._-])(?:light|on[-_]?light)(?:$|[._-])/.test(fgRp);
-    const bgHasDark = /(?:^|[._-])dark(?:$|[._-])/.test(bgRp);
-    const bgHasLight = /(?:^|[._-])light(?:$|[._-])/.test(bgRp);
-    if (bgHasDark && !fgHasDark && (mFlags.hasNonDarkBg || mFlags.hasDarkFg)) return false;
-    if (bgHasLight && fgHasDark) return false;
-    if (bgHasLight && !fgHasLight && bgEntry.mode === "dark" && (mFlags.hasNonLightBg || mFlags.hasLightFg)) return false;
-    if (fgHasDark && mFlags.hasExplicitDark && !bgHasDark) return false;
-    if (fgHasLight && mFlags.hasExplicitLight && !bgHasLight) return false;
-    return true;
-  };
-
   const skeletonPairs = [];
   const syntaxPairs = [];
   const semanticStatusPairs = [];
@@ -4929,7 +4618,7 @@ export function analyzeDtcgModesAndContrast(source) {
     const synBaseTargets =
       codeSurfaceTargets.length > 0
         ? codeSurfaceTargets
-        : pageSurfaceTargets.filter((c) => isNamedContrastPair("text", stripModePath(c), namedColors));
+        : pageSurfaceTargets.filter((c) => isPageFill(nameWords(stripModePath(c))));
     for (const syn of nonPrimList) {
       const synNorm = splitCamel(syn.path);
       if (!isSyntaxPunctuationPath(synNorm) || (syn.alpha ?? 1) <= 0) continue;
@@ -5008,9 +4697,7 @@ export function analyzeDtcgModesAndContrast(source) {
         const effBgRgb = (bg.alpha ?? 1) < 1 ? blendOver(bg.rgb, bg.alpha, defaultModeCanvas) : bg.rgb;
         const effFgRgb = blendOver(fg.rgb, fg.alpha ?? 1, effBgRgb);
         const wcagRatio = contrastRatio(effFgRgb, effBgRgb);
-        // Same badge/toast/status kind, or an on-<status> text on that status: used together by name.
-        const sameKind = Boolean(fgInfo.kind) && extractStatusAndKind(splitCamel(bg.path)).kind === fgInfo.kind;
-        const entry = asPair(modeName, fg, bg, wcagRatio, sameKind || hasPairEvidence(fg, bg));
+        const entry = asPair(modeName, fg, bg, wcagRatio, isUsedPair(fg, bg));
         const wcagPassAA = entry.wcagPassAA;
         semanticStatusPairs.push(entry);
         const pKey = `${modeName}\0${fg.path}\0${bg.path}`;
@@ -5041,65 +4728,19 @@ export function analyzeDtcgModesAndContrast(source) {
       return isTextRoleMutedSubtleSelected(np);
     });
     for (const tr of textRoleCands) {
-      const trComp = extractCompSlug(stripModePath(tr));
-      const matchedExisting = pairs.filter((p) => p.mode === modeName && p.fg === tr.path);
-      if (matchedExisting.length > 0) {
-        for (const mp of matchedExisting) {
-          textRolePairs.push(mp);
-          if (!mp.wcagPassAA && !mp.possible) {
-            pushRoleFinding({
-              ruleId: "dsaf/dtcg-contrast-fail",
-              tier: "floor",
-              severity: "error",
-              mode: modeName,
-              fg: mp.fg,
-              bg: mp.bg,
-              wcagRatio: mp.wcagRatio,
-              message: `Text role contrast fail (${modeName}): ${mp.fg} on ${mp.bg} = ${mp.wcagRatio}:1 (< 4.5:1)`,
-            });
-          }
-        }
-        continue;
-      }
-      const compFills = trComp
-        ? nonPrimList.filter(
-            (bg) =>
-              bg.path !== tr.path &&
-              (bg.alpha ?? 1) >= 1 &&
-              !isFgPath(bg.path) &&
-              !isNonFillPath(bg.path) &&
-              extractEffectiveCompSlug(stripModePath(bg), mFlags.knownCompSlugs || mFlags.compPaired) === trComp &&
-              passesPolarityGuards(tr, bg, mFlags)
-          )
-        : [];
-      const bgTargets =
-        compFills.length > 0
-          ? compFills
-          : (pageSurfaceTargets.length > 0 ? pageSurfaceTargets : fallbackBgTargets).filter(
-              (bg) => bg.path !== tr.path && passesPolarityGuards(tr, bg, mFlags)
-            );
-      for (const bg of bgTargets) {
-        const effFgRgb = blendOver(tr.rgb, tr.alpha ?? 1, bg.rgb);
-        const wcagRatio = contrastRatio(effFgRgb, bg.rgb);
-        const entry = asPair(modeName, tr, bg, wcagRatio, hasPairEvidence(tr, bg));
-        textRolePairs.push(entry);
-        const pKey = `${modeName}\0${tr.path}\0${bg.path}`;
-        if (!existingPairKeys.has(pKey)) {
-          existingPairKeys.add(pKey);
-          pairs.push(entry);
-        }
-        if (!entry.wcagPassAA && !entry.possible) {
-          pushRoleFinding({
-            ruleId: "dsaf/dtcg-contrast-fail",
-            tier: "floor",
-            severity: "error",
-            mode: modeName,
-            fg: tr.path,
-            bg: bg.path,
-            wcagRatio,
-            message: `Text role contrast fail (${modeName}): ${tr.path} on ${bg.path} = ${wcagRatio}:1 (< 4.5:1)`,
-          });
-        }
+      for (const mp of pairs.filter((p) => p.mode === modeName && p.fg === tr.path)) {
+        textRolePairs.push(mp);
+        if (mp.wcagPassAA || mp.possible) continue;
+        pushRoleFinding({
+          ruleId: "dsaf/dtcg-contrast-fail",
+          tier: "floor",
+          severity: "error",
+          mode: modeName,
+          fg: mp.fg,
+          bg: mp.bg,
+          wcagRatio: mp.wcagRatio,
+          message: `Text role contrast fail (${modeName}): ${mp.fg} on ${mp.bg} = ${mp.wcagRatio}:1 (< 4.5:1)`,
+        });
       }
     }
   }

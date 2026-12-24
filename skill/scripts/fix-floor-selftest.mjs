@@ -64,13 +64,13 @@ export function runSelfTest({
     'export function App() { return <button className="transition-all outline-none">Go</button>; }\n',
     "utf8"
   );
-  writeFileSync(heroHtml, '<video autoplay loop src="clip.mp4"></video>\n', "utf8");
+  writeFileSync(heroHtml, '<button class="outline-none">Go</button>\n<video autoplay loop src="clip.mp4"></video>\n', "utf8");
 
   section("dry-run-and-apply", () => {
     // 1. Dry-run must not modify files and must respect protectedFiles
     const dryRes = planFloorFixes(scratch);
     assert.equal(dryRes.dryRun, true);
-    assert.equal(dryRes.beforeFloor, 7);
+    assert.equal(dryRes.beforeFloor, 8);
     assert.equal(dryRes.protectedSkipped.length, 1);
     assert.equal(dryRes.filesPlanned, 3);
     assert.match(readFileSync(appCss, "utf8"), /outline: none/);
@@ -80,20 +80,20 @@ export function runSelfTest({
     assert.equal(applied.dryRun, false);
     assert.equal(applied.filesModified, 3);
     assert.equal(applied.backups.length, 3);
-    assert.equal(applied.afterFloor, 3, "Only protected.css and the two transitions that are listed should remain");
+    assert.equal(applied.afterFloor, 4, "Only protected.css, the video and the two transitions that are listed should remain");
     assert.equal(readFileSync(protectedCss, "utf8"), ".lock { transition: all 200ms; }\n");
     assert.ok(existsSync(`${appCss}.dsaf.bak`));
     assert.match(readFileSync(appTsx, "utf8"), /focus-visible:ring-2/);
-    assert.match(readFileSync(heroHtml, "utf8"), /muted playsinline/);
+    assert.match(readFileSync(heroHtml, "utf8"), /focus-visible:ring-2[^]*<video autoplay loop src/, "the video is not muted");
 
-    // Clean check without protected file leaves only the two transitions
+    // Clean check without protected file leaves only the video and the two transitions
     rmSync(protectedCss);
-    assert.equal(checkTarget(scratch, { tier: "floor" }).counts.floor, 2);
+    assert.equal(checkTarget(scratch, { tier: "floor" }).counts.floor, 3);
   });
 
   section("r1", () => {
     // 3. Round 1 regressions: nested CSS outline, :focus-within/:is() untouched, leading comment comma preserved,
-    // --rule bare prefix, TSX <video> playsInline, --max-files 0, deep protected path
+    // --rule bare prefix, --max-files 0, deep protected path
     const regFix = join(scratch, "reg-fix");
     mkdirSync(join(regFix, "a/b/c/d/e/f/tokens"), { recursive: true });
     mkdirSync(join(regFix, ".git"), { recursive: true });
@@ -119,8 +119,6 @@ export function runSelfTest({
         ":is(a, button):focus { outline: none; }",
       ].join("\n")
     );
-    const tsxVid = join(regFix, "a/b/c/d/e/f/Vid.tsx");
-    writeFileSync(tsxVid, `export function V(){ return <video autoPlay onEnded={() => ok()} src="v.mp4" />; }\n`);
     assert.equal(planFloorFixes(nestedFixCss, { maxFiles: 0 }).filesPlanned, 0, "maxFiles=0 must plan 0 files");
     assert.equal(planFloorFixes(tokRoot).protectedSkipped.length, 1, "**/tokens/*.css must protect root tokens/base.css");
     const partialPlan = planFloorFixes(nestedFixCss, { rules: ["no-100vw"] });
@@ -131,7 +129,6 @@ export function runSelfTest({
     assert.match(patchedCss, /\/\* Primary, secondary \*\//, "Must preserve leading comment");
     assert.match(patchedCss, /\.keep:focus-within \{ outline: none; \}/, "Must not corrupt :focus-within");
     assert.match(patchedCss, /:is\(a, button\):focus \{ outline: none; \}/, "Must leave :is() untouched");
-    assert.match(readFileSync(tsxVid, "utf8"), /<video muted playsInline autoPlay onEnded/, "TSX <video> must receive camelCase playsInline");
   });
 
   section("r2", () => {
@@ -185,7 +182,6 @@ export function runSelfTest({
       r3Tsx,
       [
         `<video src="/videos/autoplay-hero.mp4"><track kind="captions" src="/captions.vtt" /></video>`,
-        `<video autoplay poster="/img/muted.jpg" src="a.mp4"></video>`,
         "<button className={`px-4 outline-none`}>Go</button>",
       ].join("\n")
     );
@@ -198,7 +194,6 @@ export function runSelfTest({
     assert.doesNotMatch(r3CssAfter, /dialog::backdrop:focus-visible/, "Must not generate invalid ::backdrop:focus-visible selector");
     const r3TsxAfter = readFileSync(r3Tsx, "utf8");
     assert.match(r3TsxAfter, /<video src="\/videos\/autoplay-hero\.mp4">/, "Quoted autoplay filename must remain untouched");
-    assert.match(r3TsxAfter, /<video muted playsInline autoplay poster="\/img\/muted\.jpg"/, "Quoted muted filename must still receive muted playsInline");
     assert.match(r3TsxAfter, /outline-none focus-visible:ring-2/, "Template className outline-none must receive ring");
   });
 
@@ -333,11 +328,9 @@ export function runSelfTest({
   });
 
   section("r8", () => {
-    // 9. Round 8 regressions: Svelte {playsinline}, Vue :playsinline, :focus:hover idempotency
+    // 9. Round 8 regressions: :focus:hover idempotency
     const r8Fix = join(scratch, "r8-fix");
     mkdirSync(join(r8Fix, "src"), { recursive: true });
-    writeFileSync(join(r8Fix, "src/V.svelte"), "<video autoplay {playsinline}></video>\n");
-    writeFileSync(join(r8Fix, "src/V.vue"), '<template><video autoplay :playsinline="true" /></template>\n');
     writeFileSync(
       join(r8Fix, "src/r8.scss"),
       [
@@ -347,10 +340,6 @@ export function runSelfTest({
     );
     const r8Applied1 = applyFloorFixes(r8Fix);
     assert.equal(r8Applied1.afterFloor, 0, "All Round 8 Floor violations must auto-fix cleanly");
-    const svelteAfter = readFileSync(join(r8Fix, "src/V.svelte"), "utf8");
-    const vueAfter = readFileSync(join(r8Fix, "src/V.vue"), "utf8");
-    assert.equal(svelteAfter.match(/playsinline/gi).length, 1, "Svelte {playsinline} must not receive duplicate playsinline");
-    assert.equal(vueAfter.match(/playsinline/gi).length, 1, "Vue :playsinline=\"true\" must not receive duplicate playsinline");
     const r8ScssAfter = readFileSync(join(r8Fix, "src/r8.scss"), "utf8");
     assert.match(r8ScssAfter, /\.hov:focus-visible:hover \{/);
     assert.match(r8ScssAfter, /@apply outline-2 outline-none focus-visible:ring-2 focus-visible:ring-offset-2;/);
@@ -1440,14 +1429,6 @@ export function runSelfTest({
       assert.equal(r62SibPlainRes.beforeFloor, 2);
       assert.equal(r62SibPlainRes.afterFloor, 0);
       assert.deepEqual(r62SibPlainRes.manualSkipped, [], "R62 #7: plain rule repaired by patching :focus-visible must not emit spurious manualSkipped");
-
-      // #8: .htm case-insensitive uppercase <VIDEO autoplay>
-      const r62HtmFile = join(r62Dir, "page.htm");
-      writeFileSync(r62HtmFile, '<VIDEO autoplay src="hero.mp4"></VIDEO>\n');
-      const r62HtmRes = applyFloorFixes(r62HtmFile, { dryRun: false });
-      assert.equal(r62HtmRes.beforeFloor, 1, "R62 #8: .htm uppercase <VIDEO autoplay> must fail Floor before fix");
-      assert.equal(r62HtmRes.afterFloor, 0, "R62 #8: .htm uppercase <VIDEO autoplay> must pass Floor after fix");
-      assert.match(readFileSync(r62HtmFile, "utf8"), /<VIDEO muted playsinline autoplay src="hero\.mp4"><\/VIDEO>/);
     }
   });
 
@@ -2694,13 +2675,6 @@ export function runSelfTest({
       assert.equal(r116TodoBraceRes.beforeFloor, 0, "R116 <style jsx> // TODO { must not break :focus-visible pairing");
       assert.equal(r116TodoBraceRes.filesModified, 0, "R116 <style jsx> // TODO { must not modify file");
       assert.equal(readFileSync(r116TodoBrace, "utf8"), r116TodoBraceSrc);
-
-      const r116JsVid = join(r116Dir, "video-jsx.js");
-      writeFileSync(r116JsVid, "export const V = () => <video autoPlay />;\n");
-      const r116JsVidRes = applyFloorFixes(r116JsVid, { dryRun: false, dsCss: false });
-      assert.equal(r116JsVidRes.beforeFloor, 1, "R116 .js JSX <video autoPlay /> must have beforeFloor=1");
-      assert.equal(r116JsVidRes.afterFloor, 0, "R116 .js JSX <video autoPlay /> must have afterFloor=0");
-      assert.equal(readFileSync(r116JsVid, "utf8"), "export const V = () => <video muted playsInline autoPlay />;\n");
     }
   });
 
@@ -3029,7 +3003,7 @@ export function runSelfTest({
       const dryRes = applyFloorFixes(w1cDir, { dryRun: true, dsCss: false });
       assert.equal(dryRes.dryRun, true);
       assert.equal(dryRes.protectedSkipped.length, 1);
-      assert.ok(dryRes.patchesPlanned >= 6, `Wave 1C dryRun expected >= 6 planned patches: ${JSON.stringify(dryRes)}`);
+      assert.ok(dryRes.patchesPlanned >= 5, `Wave 1C dryRun expected >= 5 planned patches: ${JSON.stringify(dryRes)}`);
       assert.equal(readFileSync(btnTsx, "utf8"), btnOrig);
       assert.equal(readFileSync(styleCss, "utf8"), cssOrig);
 
@@ -3046,10 +3020,9 @@ export function runSelfTest({
 
       // Apply remaining auto-fixes across Button.tsx and style.css
       const fullRes = applyFloorFixes(w1cDir, { dryRun: false, dsCss: false });
-      assert.equal(fullRes.afterFloor, 2, `Only protected locked.tsx and the hover class of an @apply should remain: ${JSON.stringify(fullRes)}`);
+      assert.equal(fullRes.afterFloor, 4, `Only protected locked.tsx and the hover: classes should remain: ${JSON.stringify(fullRes)}`);
       const btnAfter = readFileSync(btnTsx, "utf8");
-      assert.ok(btnAfter.includes("enabled:hover:bg-surface enabled:hover:text-foreground"), btnAfter);
-      assert.ok(btnAfter.includes('active && "enabled:hover:bg-surface"'), btnAfter);
+      assert.ok(btnAfter.includes(" hover:bg-surface hover:text-foreground") && btnAfter.includes('active && "hover:bg-surface"'), btnAfter);
       assert.ok(btnAfter.includes("focus-visible:ring-2 focus:ring-offset-2"), btnAfter);
       assert.ok(btnAfter.includes("focus-visible:outline-none focus:ring-2"), "focus-visible: sibling must NOT rewrite paired focus:ring-2");
 
@@ -3059,7 +3032,7 @@ export function runSelfTest({
 
       // Post-apply check verifies 0 remaining Wave 1C findings on Button.tsx and idempotent 2nd pass
       const postBtnCheck = scanUiContent(btnAfter, "Button.tsx", { tier: "all" }).active.filter((f) =>
-        ["dsaf/no-hover-on-disabled", "dsaf/disabled-cursor", "dsaf/focus-outline-keyboard-only"].includes(f.ruleId)
+        ["dsaf/disabled-cursor", "dsaf/focus-outline-keyboard-only"].includes(f.ruleId)
       );
       assert.equal(postBtnCheck.length, 0, `Button.tsx must have 0 Wave 1C findings after fix: ${JSON.stringify(postBtnCheck)}`);
       const secondRun = applyFloorFixes(w1cDir, { dryRun: false, dsCss: false });
@@ -3193,7 +3166,7 @@ export function runSelfTest({
   });
 
   section("r4.4", () => {
-    // R4.4: Plain CSS no-hover-on-disabled + HTML/JSX a11y Floor auto-fixes (autofocus, positive-tabindex, html-has-lang)
+    // R4.4: Plain CSS no-hover-on-disabled + HTML/JSX a11y Floor auto-fixes (positive-tabindex, html-has-lang)
     {
       const r44Dir = join(scratch, "r44-safe-floor");
       mkdirSync(r44Dir, { recursive: true });
@@ -3232,12 +3205,12 @@ export function runSelfTest({
       );
       const hoverRes1 = applyFloorFixes(hoverCss, { dryRun: false, dsCss: false });
       assert.equal(hoverRes1.beforeFloor, 7, `R4.4 hover.css expected beforeFloor=7: ${JSON.stringify(hoverRes1)}`);
-      assert.equal(hoverRes1.afterFloor, 0, `R4.4 hover.css expected afterFloor=0: ${JSON.stringify(hoverRes1)}`);
+      assert.equal(hoverRes1.afterFloor, 2, `R4.4 hover.css: the ::before and ::after rules are listed: ${JSON.stringify(hoverRes1)}`);
       const hoverOut = readFileSync(hoverCss, "utf8");
       assert.match(hoverOut, /\.btn:hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\)\s*\{/);
-      assert.match(hoverOut, /\.btn:hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\)::before\s*\{/);
+      assert.match(hoverOut, /\.btn:hover::before\s*\{/);
       assert.match(hoverOut, /&:hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\)\s*\{/);
-      assert.match(hoverOut, /&:hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\)::after\s*\{/);
+      assert.match(hoverOut, /&:hover::after\s*\{/);
       assert.match(
         hoverOut,
         /\.cta:hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\), \.cta:focus-visible, \.cta:disabled:hover, \.cta:hover:not\(:disabled\), \.cta:hover:not\(\[aria-disabled="true"\]\), \.cta-note:not\(:hover\)/
@@ -3287,7 +3260,7 @@ export function runSelfTest({
       assert.equal(readFileSync(hoverSkipTsx, "utf8"), hoverSkipOrig);
       assert.equal(hoverSkipRes.manualSkipped.length, 2);
 
-      // 2. HTML: a11y-html-has-lang + a11y-no-autofocus + a11y-positive-tabindex
+      // 2. HTML: a11y-html-has-lang + a11y-positive-tabindex
       const pageHtml = join(r44Dir, "page.html");
       writeFileSync(
         pageHtml,
@@ -3298,7 +3271,7 @@ export function runSelfTest({
           "<body>",
           "  <main>",
           '    <label for="q">Query</label>',
-          '    <input id="q" type="text" autofocus>',
+          '    <input id="q" type="text">',
           '    <button tabindex="5">Go</button>',
           "    <div tabindex='2'>Box</div>",
           '    <span tabindex=3>Chip</span>',
@@ -3311,12 +3284,10 @@ export function runSelfTest({
         ].join("\n")
       );
       const htmlRes1 = applyFloorFixes(pageHtml, { dryRun: false, dsCss: false, lang: "vi" });
-      assert.equal(htmlRes1.beforeFloor, 5, `R4.4 page.html expected beforeFloor=5: ${JSON.stringify(htmlRes1)}`);
+      assert.equal(htmlRes1.beforeFloor, 4, `R4.4 page.html expected beforeFloor=4: ${JSON.stringify(htmlRes1)}`);
       assert.equal(htmlRes1.afterFloor, 0, `R4.4 page.html expected afterFloor=0: ${JSON.stringify(htmlRes1)}`);
       const pageHtmlOut = readFileSync(pageHtml, "utf8");
       assert.match(pageHtmlOut, /<html lang="vi" class="light">/);
-      assert.match(pageHtmlOut, /<input id="q" type="text">/);
-      assert.doesNotMatch(pageHtmlOut, /autofocus/i);
       assert.match(pageHtmlOut, /<button tabindex="0">Go<\/button>/);
       assert.match(pageHtmlOut, /<div tabindex='0'>Box<\/div>/);
       assert.match(pageHtmlOut, /<span tabindex=0>Chip<\/span>/);
@@ -3343,26 +3314,18 @@ export function runSelfTest({
       assert.equal(applyFloorFixes(xmlLangHtml, { dryRun: false, dsCss: false }).patchesApplied, 0);
       assert.equal(readFileSync(xmlLangHtml, "utf8"), xmlLangOrig);
 
-      // 3. JSX/TSX: autoFocus / autoFocus={true} / multiline + tabIndex={N} + dynamic guard
+      // 3. JSX/TSX: tabIndex={N}, with autoFocus listed and kept
       const formTsx = join(r44Dir, "Form.tsx");
       writeFileSync(
         formTsx,
         [
-          "export function Form({ dynFocus }: { dynFocus: boolean }) {",
+          "export function Form() {",
           "  return (",
           "    <div>",
           '      <input aria-label="First" autoFocus />',
-          '      <input aria-label="Second" autoFocus={true} placeholder="Name" />',
-          "      <input",
-          '        aria-label="Multiline"',
-          "        autoFocus",
-          '        type="email"',
-          "      />",
-          '      <input aria-label="SafeFalse" autoFocus={false} />',
           '      <button tabIndex={4}>Submit</button>',
           '      <button tabIndex={(2)}>Next</button>',
           '      <input aria-label="StrTab" tabIndex={"7"} />',
-          '      <input aria-label="DynFocus" autoFocus={dynFocus} />',
           "    </div>",
           "  );",
           "}",
@@ -3370,19 +3333,15 @@ export function runSelfTest({
         ].join("\n")
       );
       const formRes1 = applyFloorFixes(formTsx, { dryRun: false, dsCss: false });
-      assert.equal(formRes1.beforeFloor, 7, `R4.4 Form.tsx expected beforeFloor=7: ${JSON.stringify(formRes1)}`);
-      assert.equal(formRes1.afterFloor, 1, `R4.4 Form.tsx expected only dynamic autoFocus={dynFocus} remaining: ${JSON.stringify(formRes1)}`);
+      assert.equal(formRes1.beforeFloor, 4, `R4.4 Form.tsx expected beforeFloor=4: ${JSON.stringify(formRes1)}`);
+      assert.equal(formRes1.afterFloor, 1, `R4.4 Form.tsx expected only autoFocus remaining: ${JSON.stringify(formRes1)}`);
       assert.equal(formRes1.manualSkipped.length, 1);
       assert.equal(formRes1.manualSkipped[0].ruleId, "dsaf/a11y-no-autofocus");
       const formOut = readFileSync(formTsx, "utf8");
-      assert.match(formOut, /<input aria-label="First" \/>/);
-      assert.match(formOut, /<input aria-label="Second" placeholder="Name" \/>/);
-      assert.match(formOut, /<input\n\s+aria-label="Multiline"\n\s+type="email"\n\s+\/>/);
-      assert.match(formOut, /<input aria-label="SafeFalse" autoFocus=\{false\} \/>/);
+      assert.match(formOut, /<input aria-label="First" autoFocus \/>/);
       assert.match(formOut, /<button tabIndex=\{0\}>Submit<\/button>/);
       assert.match(formOut, /<button tabIndex=\{0\}>Next<\/button>/);
       assert.match(formOut, /<input aria-label="StrTab" tabIndex=\{0\} \/>/);
-      assert.match(formOut, /<input aria-label="DynFocus" autoFocus=\{dynFocus\} \/>/);
       const formRes2 = applyFloorFixes(formTsx, { dryRun: false, dsCss: false });
       assert.equal(formRes2.patchesApplied, 0, `R4.4 Form.tsx second pass must be idempotent: ${JSON.stringify(formRes2)}`);
 
@@ -3392,13 +3351,10 @@ export function runSelfTest({
       const onlyTab = applyFloorFixes(scopedHtml, { dryRun: false, dsCss: false, rules: ["a11y-positive-tabindex"] });
       assert.equal(onlyTab.patchesApplied, 1);
       assert.equal(readFileSync(scopedHtml, "utf8"), '<html><head><title>S</title></head><body><main><input aria-label="Q" autofocus tabindex="0"></main></body></html>\n');
-      const onlyAf = applyFloorFixes(scopedHtml, { dryRun: false, dsCss: false, rules: ["a11y-no-autofocus"] });
-      assert.equal(onlyAf.patchesApplied, 1);
-      assert.equal(readFileSync(scopedHtml, "utf8"), '<html><head><title>S</title></head><body><main><input aria-label="Q" tabindex="0"></main></body></html>\n');
       // R14-tokens-6: the page language is not guessed; without --lang the finding stays and is listed as manual
       const noLang = applyFloorFixes(scopedHtml, { dryRun: false, dsCss: false, rules: ["a11y-html-has-lang"] });
       assert.equal(noLang.patchesApplied, 0);
-      assert.equal(noLang.afterFloor, 1);
+      assert.equal(noLang.afterFloor, 2);
       assert.match(noLang.manualSkipped[0].reason, /--lang <tag>/);
       assert.match(readFileSync(scopedHtml, "utf8"), /^<html><head>/);
       for (const bad of ["", "e", 'en" onload="x', "--apply"]) {
@@ -3406,8 +3362,8 @@ export function runSelfTest({
       }
       const onlyLang = applyFloorFixes(scopedHtml, { dryRun: false, dsCss: false, rules: ["a11y-html-has-lang"], lang: "en" });
       assert.equal(onlyLang.patchesApplied, 1);
-      assert.equal(onlyLang.afterFloor, 0);
-      assert.equal(readFileSync(scopedHtml, "utf8"), '<html lang="en"><head><title>S</title></head><body><main><input aria-label="Q" tabindex="0"></main></body></html>\n');
+      assert.equal(onlyLang.afterFloor, 1, "autofocus is left");
+      assert.equal(readFileSync(scopedHtml, "utf8"), '<html lang="en"><head><title>S</title></head><body><main><input aria-label="Q" autofocus tabindex="0"></main></body></html>\n');
     }
   });
 
@@ -3588,7 +3544,8 @@ export function runSelfTest({
       const tkSvelte = join(tk, "src/Card.svelte");
       writeFileSync(tkSvelte, '<div class="c">x</div>\n<style>\n.c { border-color: #e11d48; }\n</style>\n');
 
-      const tkPlan = planFloorFixes(tk, { dsCss: false });
+      const colorRules = ["hardcoded-color"];
+      const tkPlan = planFloorFixes(tk, { dsCss: false, rules: colorRules });
       const tkPatches = tkPlan.files.flatMap((f) => f.patches.map((p) => `${f.rel}:${p.line}:${p.summary}`));
       const scssPatches = tkPatches.filter((x) => x.startsWith("src/app.scss:"));
       // applied: exact match (L2), gradient arguments (L9 x2), Tailwind @theme token (L14), case-insensitive hex (L18)
@@ -3613,12 +3570,19 @@ export function runSelfTest({
       assert.match(tkSkip("src/app.scss", 10), /argument of rgba\(\)/, "rule 4: Sass rgba(#hex, a)");
       assert.match(tkSkip("src/app.scss", 19), /block that defines custom properties/, "rule 4: token/theme block");
       assert.match(tkSkip("src/Card.vue", 2), /not inside a stylesheet or <style> block/, "rule 5: inline style attribute is not edited");
-      assert.equal(tkSkip("src/app.scss", 16), "", "novel colors are not listed without --rule");
+      // Without --rule nothing is replaced: each such color is listed with what to write, and a color without a token is not.
+      const tkPlain = planFloorFixes(tk, { dsCss: false });
+      assert.equal(tkPlain.patchesPlanned, 0, "a plain run does not replace colors");
+      const toWrite = tkPlain.manualSkipped.filter((m) => /^token fix: a token matches this color \(write var\(--.*, or pass --rule hardcoded-color to replace it\)$/.test(m.reason));
+      assert.equal(toWrite.length, tkPatches.length, "a plain run lists each color that --rule replaces");
+      assert.ok(toWrite.some((m) => m.file === "src/Card.vue" && m.line === 5 && m.reason.includes("write var(--color-brand, #1d4ed8),")));
+      assert.ok(!tkPlain.manualSkipped.some((m) => m.file === "src/app.scss" && m.line === 16), "novel colors are not listed without --rule");
 
-      // The check hint and the planner use one predicate: the plannable markers equal the planned token patches.
+      // The markers equal the planned token patches, and the hint for a plain `dsaf fix` counts none of them.
       const tkScan = scanTarget(tk, {});
       const plannable = tkScan.ciFindings.active.filter((f) => !f.demotedBy && isTokenFixPlannable(f));
       assert.equal(plannable.length, tkPatches.length, `hint predicate (${plannable.length}) must equal planned token patches (${tkPatches.length})`);
+      assert.ok(plannable.every((f) => findingFixPlannable(f) === false), "the check hint does not count a color");
 
       // Same contract for dsaf/focus-outline-keyboard-only: the rule is fixable, but only Tailwind/@apply ring tokens
       // are patched. CSS `:focus` rules and focus:outline-* tokens must count neither in the hint nor in the plan.
@@ -3649,7 +3613,7 @@ export function runSelfTest({
       assert.deepEqual([...new Set(fkManual)].sort(), ["src/Btn.tsx:2", "src/btn.css:1"], `focus findings the hint does not count are manual: ${JSON.stringify(fkManual)}`);
 
       // --allow-near adds the near match; --rule hardcoded-color lists novel colors too.
-      const nearPlan = planFloorFixes(tk, { dsCss: false, allowNear: true });
+      const nearPlan = planFloorFixes(tk, { dsCss: false, allowNear: true, rules: colorRules });
       assert.ok(
         nearPlan.files.some((f) => f.rel === "src/app.scss" && f.patches.some((p) => p.line === 3 && /#1e4ed9 with var\(--color-brand, #1e4ed9\) \(near/.test(p.summary))),
         "--allow-near applies the near match"
@@ -3659,7 +3623,7 @@ export function runSelfTest({
       assert.ok(rulePlan.files.every((f) => f.patches.every((p) => p.ruleId === "dsaf/hardcoded-color")));
 
       // Apply with backup: hazards untouched, exact literals replaced; a second run plans nothing.
-      const tkApplied = applyFloorFixes(tk, { dryRun: false, dsCss: false, backup: true });
+      const tkApplied = applyFloorFixes(tk, { dryRun: false, dsCss: false, backup: true, rules: colorRules });
       assert.equal(tkApplied.patchesApplied, tkPatches.length);
       assert.ok(existsSync(`${tkScss}.dsaf.bak`) && readFileSync(`${tkScss}.dsaf.bak`, "utf8") === tkScssSrc, "backup keeps the original");
       const tkOut = readFileSync(tkScss, "utf8");
@@ -3674,9 +3638,9 @@ export function runSelfTest({
       assert.match(tkOut, /background: #fff;/);
       assert.match(readFileSync(join(tk, "src/tokens.css"), "utf8"), /--color-brand: #1d4ed8;/, "token definitions untouched");
       assert.match(readFileSync(tkVue, "utf8"), /style="color: #e11d48"/);
-      const tkAgain = planFloorFixes(tk, { dsCss: false });
+      const tkAgain = planFloorFixes(tk, { dsCss: false, rules: colorRules });
       assert.equal(tkAgain.patchesPlanned, 0, "idempotent: a second run plans zero patches");
-      assert.equal(planFloorFixes(tk, { dsCss: false, maxFiles: 0, allowNear: true }).filesPlanned, 0, "--max-files 0 caps token fixes too");
+      assert.equal(planFloorFixes(tk, { dsCss: false, maxFiles: 0, allowNear: true, rules: colorRules }).filesPlanned, 0, "--max-files 0 caps token fixes too");
     }
   });
 
@@ -3852,33 +3816,23 @@ export function runSelfTest({
       ["a.scss", ".a { &:hover { transition: all $d; } }\n.e:focus-visible { outline: none; }\n", 1, "outline: 2px"],
       ["a.pcss", ".a { transition: all .2s; }\n.e:focus-visible { outline: none; }\n", 1, "outline: 2px"],
       ["a.less", ".a { transition: all @d; }\n", 1],
-      ["a.html", `<style>.a { transition: all .2s; }</style>\n<p class="${tw}"></p>\n<p style="transition: all .2s"></p>\n<input autofocus>\n`, 5, "<input>"],
-      ["a.tsx", `export const A = () => <p className="${tw}" style={{ transition: "all .2s" }}><input autoFocus /></p>;\nconst b = cva("transition-all");\nconst C = styled.p\`transition: all .2s;\`;\n`, 6, "<input />"],
-      ["a.vue", '<template><p class="transition-all" :class="{ on }" /><input autofocus></template>\n<style>.a { transition: all .2s; }</style>\n<style lang="less">.b { transition: all .2s; }</style>\n', 3, "<input>"],
-      ["a.svelte", '<p class="transition-all" class:on={on}></p>\n<input autofocus>\n<style>.a { transition: all .2s; }</style>\n', 2, "<input>"],
-      ["a.astro", '<p class="transition-all"></p>\n<input autofocus>\n<style>.a { transition: all .2s; }</style>\n', 2, "<input>"],
+      ["a.html", `<style>.a { transition: all .2s; }</style>\n<p class="${tw}"></p>\n<p style="transition: all .2s"></p>\n<b tabindex="5">\n`, 5, '<b tabindex="0">'],
+      ["a.tsx", `export const A = () => <p className="${tw}" style={{ transition: "all .2s" }}><b tabIndex={5} /></p>;\nconst b = cva("transition-all");\nconst C = styled.p\`transition: all .2s;\`;\n`, 6, "<b tabIndex={0} />"],
+      ["a.vue", '<template><p class="transition-all" :class="{ on }" /><b tabindex="5"></template>\n<style>.a { transition: all .2s; }</style>\n<style lang="less">.b { transition: all .2s; }</style>\n', 3, '<b tabindex="0">'],
+      ["a.svelte", '<p class="transition-all" class:on={on}></p>\n<b tabindex="5">\n<style>.a { transition: all .2s; }</style>\n', 2, '<b tabindex="0">'],
+      ["a.astro", '<p class="transition-all"></p>\n<b tabindex="5">\n<style>.a { transition: all .2s; }</style>\n', 2, '<b tabindex="0">'],
       ["a.mdx", '<p className="transition-all">x</p>\n', 1],
     ]) {
       const only = applyTo("r14-68", { [file]: text }, { rules: ["no-transition-all"] });
       assert.equal(only.after[file], text, `R14-tokens-68: ${file}`);
       assert.ok(only.reasons.length === count && only.reasons.every((x) => /does not edit transition: all.*name the properties that change: color, .*transform, and any other that a state of this element changes$/.test(x)), `R14-tokens-68: ${file}: ${only.reasons.join("\n")}`);
       const { after, reasons } = applyTo("r14-68", { [file]: text }, { profile: "strict" });
-      const keptOf = (t) => t.match(/[^\n]*transition[^\n]*/g).join("\n").replace(/ ?auto[fF]ocus/, "");
-      assert.equal(keptOf(after[file]).replaceAll("<input >", "<input>"), keptOf(text), `R14-tokens-68: ${file}`);
+      const keptOf = (t) => t.match(/[^\n]*transition[^\n]*/g).join("\n").replace(/(tabindex=["{])\d/i, "$1");
+      assert.equal(keptOf(after[file]), keptOf(text), `R14-tokens-68: ${file}`);
       assert.equal(reasons.filter((x) => /does not edit transition: all/.test(x)).length, count, `R14-tokens-68: ${file}`);
       if (fixed) assert.ok(after[file].includes(fixed), `R14-tokens-68: ${file}: ${after[file]}`);
     }
     assert.equal(RULE_METADATA["dsaf/no-transition-all"].fixable, false, "R14-tokens-68: the check hint does not count it");
-  });
-
-  section("r14-tokens-39", () => {
-    // R14-tokens-39: `enabled:hover:` wins over `active:`, so two classes that may set the same property under another
-    // name stop the edit.
-    const button = (classes) => ({ "a.html": `<button class="${classes} disabled:opacity-50">x</button>` });
-    checkCases("r14-39", "no-hover-on-disabled", [
-      ...["hover:px-10 active:p-8", "hover:w-10 active:size-8", "hover:block active:hidden", "hover:-mt-1 active:m-0", "hover:bg-red-500 active:[background:blue]", "hover:outline-none focus:[outline:2px_solid]", "hover:border-red-500 active:border-2"].map((c) => [button(c), false]),
-      ...["hover:bg-red-500 focus-visible:ring-2 active:scale-95", "hover:bg-red-500 focus:outline-none", "hover:px-10 active:hover:px-8", "hover:opacity-80"].map((c) => [button(c), true]),
-    ]);
   });
 
   section("r14-tokens-41", () => {
@@ -4261,26 +4215,7 @@ export function runSelfTest({
       ["hardcoded-color", `${root}.x{color:\n#0055cc\n}`, `${root}.x{color:\nvar(--b)\n}`],
       ["named-color", `${root}.x{COLOR:/* c */TOMATO}`, `${root}.x{COLOR:/* c */var(--t)}`],
     ];
-    const removed = (name, value) => [
-      [`<input ${name}>`, "<input>"],
-      [`<INPUT ${name}/>`, "<INPUT />"],
-      [`<input ${name} />`, "<input />"],
-      [`<input required ${name}/>`, "<input required />"],
-      [`<input ${name} required/>`, "<input required/>"],
-      [`<input ${name} ${name}/>`, "<input />"],
-      [`<input type="text"${name}/>`, '<input type="text"/>'],
-      [`<input type="text"${name} required>`, '<input type="text"required>'],
-      [`<input ${name}=${value}/>`, "<input />"],
-      [`<input ${name}=${value}required/>`, "<input required/>"],
-      [`<input\n  required\n  ${name}\n/>`, "<input\n  required\n/>"],
-      [`<input\n  ${name}\n  required\n/>`, "<input\n  required\n/>"],
-      [`<input\trequired\t${name}\ttype="text">`, '<input\trequired\ttype="text">'],
-    ].map(([before, after]) => ["a11y-no-autofocus", before, after]);
     const html = [
-      ...removed("autofocus", '""'),
-      ...removed("AutoFocus", "'true'"),
-      ["a11y-no-autofocus", "<input type=text autofocus/>", "<input type=text />"],
-      ["a11y-no-autofocus", "<input autofocus=autofocus/>", "<input>"], // in HTML the value is `autofocus/`
       ["a11y-positive-tabindex", '<b TABINDEX = "3"title="a">x</b>', '<b TABINDEX = "0"title="a">x</b>'],
       ["a11y-positive-tabindex", "<b\n tabindex=\n'+3'/>", "<b\n tabindex=\n'0'/>"],
       ["a11y-positive-tabindex", "<b tabindex=3>x</b>", "<b tabindex=0>x</b>"],
@@ -4288,15 +4223,9 @@ export function runSelfTest({
       ["a11y-html-has-lang", '<html\n class="a">', '<html lang="en"\n class="a">'],
       ["a11y-html-has-lang", "<html LANG=''class=a>", "<html LANG='en'class=a>"],
       ["a11y-html-has-lang", "<html class=a lang>", '<html class=a lang="en">'],
-      ["no-autoplay-unmuted", "<VIDEO AUTOPLAY></VIDEO>", "<VIDEO muted playsinline AUTOPLAY></VIDEO>"],
-      ["no-autoplay-unmuted", '<video\nautoplay=""controls></video>', '<video muted playsinline\nautoplay=""controls></video>'],
     ];
     const jsx = [
-      ...removed("autoFocus", "{true}"),
-      ["a11y-no-autofocus", "<input autoFocus{...p}/>", "<input {...p}/>"],
-      ["a11y-no-autofocus", "<input /* c */ autoFocus /* d */ required/>", "<input /* c */ /* d */ required/>"],
       ["a11y-positive-tabindex", '<b tabIndex={ 3 }id="a"/>', '<b tabIndex={0}id="a"/>'],
-      ["no-autoplay-unmuted", "<video autoPlay/>", "<video muted playsInline autoPlay/>"],
       ["no-outline-none-naked", '<button className="outline-none"id="a"/>', '<button className="outline-none focus-visible:ring-2 focus-visible:ring-offset-2"id="a"/>'],
       ["no-outline-none-naked", "<button className={cn('outline-none',a)}/>", "<button className={cn('outline-none focus-visible:ring-2 focus-visible:ring-offset-2',a)}/>"],
       ["disabled-cursor", '<button className="disabled:cursor-pointer"id="a"/>', '<button className="disabled:cursor-default"id="a"/>'],
@@ -4315,16 +4244,16 @@ export function runSelfTest({
       }
     }
     // One such attribute does not stop the other patches of the file.
-    const { after } = applyTo("r14-52", { "A.tsx": 'export const A = () => <p><input autoFocus/><button className="outline-none">x</button></p>;\n' }, { profile: "strict" });
-    assert.match(after["A.tsx"], /<input \/><button className="outline-none focus-visible:ring-2/, "R14-tokens-52: both patches");
-    const spread = applyTo("r14-52", { "A.tsx": 'export const A = (p) => <p><input autoFocus/><button {...{ className: "outline-none" }} type="button">x</button></p>;\n' }, { profile: "strict" });
-    assert.match(spread.after["A.tsx"], /<input \/>/, `R14-tokens-52: a class in a spread: ${spread.reasons}`);
+    const { after } = applyTo("r14-52", { "A.tsx": 'export const A = () => <p><b tabIndex={3}/><button className="outline-none">x</button></p>;\n' }, { profile: "strict" });
+    assert.match(after["A.tsx"], /<b tabIndex=\{0\}\/><button className="outline-none focus-visible:ring-2/, "R14-tokens-52: both patches");
+    const spread = applyTo("r14-52", { "A.tsx": 'export const A = (p) => <p><b tabIndex={3}/><button {...{ className: "outline-none" }} type="button">x</button></p>;\n' }, { profile: "strict" });
+    assert.match(spread.after["A.tsx"], /<b tabIndex=\{0\}\/>/, `R14-tokens-52: a class in a spread: ${spread.reasons}`);
     // The check itself: an attribute that is lost or joined to the next one is seen in any spelling.
     const tagsOf = (text) => [...text.matchAll(/<(\w+)([^>]*)>/g)].map((m) => ({ start: m.index, end: m.index + m[0].length, name: m[1], text: m[0], attrs: [...m[2].matchAll(/[^\s"]+(?:"[^"]*")?/g)].map((a) => ({ start: m.index + 1 + m[1].length + a.index, end: m.index + 1 + m[1].length + a.index + a[0].length })) }));
     const markup = '<input type=text autofocus required>';
     const from = markup.indexOf("autofocus");
     for (const [start, end, replacement, ok] of [[from - 1, from + 9, "", true], [from, from + 10, "", true], [from - 1, from + 10, "", false], [from - 1, from + 18, "", false], [6, 6, " muted", true], [6, 6, " muted a", true], [6, 6, "muted", false], [from, from + 9, "", true]]) {
-      const ed = { start, end, replacement, ruleId: "dsaf/a11y-no-autofocus" };
+      const ed = { start, end, replacement, ruleId: "dsaf/a11y-positive-tabindex" };
       assert.equal(isFaithfulPlan(markup, markup.slice(0, start) + replacement + markup.slice(end), [ed], () => [], tagsOf), ok, `R14-tokens-52: ${JSON.stringify(ed)}`);
     }
   });
@@ -4492,19 +4421,14 @@ export function runSelfTest({
     const jsx = (tag) => `export const A = () => ${tag};\n`;
     for (const [file, before, want] of [
       ["a.html", "<a class=btn href=/about/ tabindex=2>x</a>", "<a class=btn href=/about/ tabindex=0>x</a>"],
-      ["a.html", "<input type=text src=/a/ autofocus name=x>", "<input type=text src=/a/ name=x>"],
-      ["a.html", "<input type=text autofocus=autofocus/>", "<input type=text>"],
-      ["a.html", "<input name=a/ autofocus tabindex=5 value=/>", "<input name=a/ tabindex=0 value=/>"],
-      ["a.html", '<input type="text"\n  autofocus\n  autofocus="autofocus"\n  name=a>', '<input type="text"\n  name=a>'],
+      ["a.html", "<input name=a/ tabindex=5 value=/>", "<input name=a/ tabindex=0 value=/>"],
       ["a.html", '<a href="#"\n tabindex="2"\n tabindex="3"\n id=a>x</a>', '<a href="#"\n tabindex="0"\n tabindex="0"\n id=a>x</a>'],
       ["a.html", "<a href=/{{ x }}/ tabindex=2>x</a>", "<a href=/{{ x }}/ tabindex=0>x</a>"],
-      ["A.svelte", "<input type=text autofocus=autofocus/>", "<input type=text />"],
       ["A.svelte", "<input tabindex=2/>", "<input tabindex=0/>"],
       ["A.vue", "<template><a href=/x/ tabindex=2>x</a></template>", "<template><a href=/x/ tabindex=0>x</a></template>"],
       ["A.tsx", jsx('<a href="#"\n tabIndex={2}\n tabIndex="3">x</a>'), jsx('<a href="#"\n tabIndex={0}\n tabIndex="0">x</a>')],
-      ["A.tsx", jsx("<input\n autoFocus\n autoFocus={true}\n name=\"a\"/>"), jsx('<input\n name="a"/>')],
     ]) {
-      const { after, reasons } = applyTo("r14-60", { [file]: before }, { rules: ["a11y-no-autofocus", "a11y-positive-tabindex"] });
+      const { after, reasons } = applyTo("r14-60", { [file]: before }, { rules: ["a11y-positive-tabindex"] });
       assert.equal(after[file], want, `R14-tokens-60: ${reasons}`);
     }
   });
@@ -4522,26 +4446,90 @@ export function runSelfTest({
     }
     checkCases("r14-33", "no-hover-on-disabled", [
       [{ "a.css": ".btn:disabled { opacity: .5; }\n.btn-group:hover > .btn { background: #ccc; }" }, false],
-      [{ "a.css": ".btn:disabled { opacity: .5; }\n.btn:hover::before { color: red; }" }, true],
+      [{ "a.css": ".btn:disabled { opacity: .5; }\n.btn:hover::before { color: red; }" }, false],
     ]);
   });
 
-  section("r14-tokens-34", () => {
-    // R14-tokens-34: `enabled:` goes only on an element that can be disabled and whose classes are all known.
-    const tw = "hover:bg-red-500 disabled:opacity-50";
-    checkCases("r14-34", "no-hover-on-disabled", [
-      // A plain `disabled:` on a link is no finding (tests/rules/no-hover-on-disabled/valid/tw-link.html); `aria-disabled:` is.
-      [{ "a.html": `<a href="/x" class="hover:bg-red-500 aria-disabled:opacity-50">x</a>` }, false],
-      [{ "a.tsx": `export const A = () => <Button className="${tw}">x</Button>;` }, false],
-      [{ "a.tsx": `export const A = ({ asChild }) => { const C = asChild ? Slot : "button"; return <C className="${tw}" />; };` }, false],
-      [{ "a.tsx": `const b = cva("${tw}");` }, false],
-      [{ "a.tsx": `export const A = ({ className }) => <button className={cn("${tw}", className)} />;` }, false],
-      [{ "a.css": `.btn { @apply ${tw}; }` }, false],
-      [{ "a.html": `<button class="${tw} active:bg-red-700">x</button>` }, false],
-      [{ "a.html": `<button class="${tw} brand">x</button>`, "a.css": ".brand:hover { background: blue; }" }, false],
-      [{ "a.html": `<button class="${tw} active:scale-95">x</button>` }, true],
-      [{ "a.html": `<button class="${tw}">x</button>` }, true],
-    ]);
+  section("r14-tokens-73", () => {
+    // R14-tokens-73: with --rule the exit code follows the findings of the named rules, also below the Floor tier.
+    const dir = join(scratch, "r14-73");
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    writeFileSync(join(dir, "a.css"), ".f:focus { outline: 2px solid red; }\n");
+    for (const [args, status] of [[[], 0], [["--rule", "focus-outline-keyboard-only"], 1]]) {
+      const cli = spawnSync(process.execPath, [fileURLToPath(FIX_MODULE_URL), dir, "--apply", "--json", ...args], { encoding: "utf8" });
+      assert.deepEqual([cli.status, JSON.parse(cli.stdout).afterFloor], [status, 0], `R14-tokens-73: ${args}`);
+    }
+  });
+
+  section("r14-tokens-72", () => {
+    // R14-tokens-72: `enabled:hover:` has a higher specificity than `hover:`, so it can override the pressed or focus style
+    // of a rule in another file or package. The classes are listed with what to write, and never edited.
+    const tw = "hover:bg-blue-700 md:hover:underline disabled:opacity-50";
+    for (const files of [
+      { "a.html": `<button class="${tw}">x</button>` },
+      { "a.html": `<div class="toolbar"><button class="${tw}">x</button></div>`, "a.css": ".toolbar button:active { background-color: #1e3a8a; }" },
+      { "a.tsx": `export const A = () => <button className="${tw}">x</button>;` },
+      { "a.vue": `<template><button class="${tw}">x</button></template>` },
+      { "a.tsx": `const b = cva("${tw}");` },
+      { "a.css": `.btn { @apply ${tw}; }` },
+    ]) {
+      const { after, reasons } = applyTo("r14-72", files, { rules: ["no-hover-on-disabled"] });
+      assert.deepEqual(after, files, "R14-tokens-72");
+      assert.ok(reasons.length === 1 && reasons[0].includes("write enabled:hover:bg-blue-700 md:enabled:hover:underline instead of hover:bg-blue-700 md:hover:underline "), `R14-tokens-72: ${reasons}`);
+      const [name, text] = Object.entries(files)[0];
+      const found = scanUiContent(text, name, { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-hover-on-disabled");
+      assert.ok(found.length > 0 && found.every((f) => findingFixPlannable(f) === false), "R14-tokens-72: the check hint does not count it");
+    }
+    // A CSS rule is edited: `:where()` has no specificity (Selectors 4, 17), so the rule wins and loses as before. Nothing
+    // but the guard is written, and only behind `:hover`.
+    const GUARD = ':where(:not(:disabled):not([aria-disabled="true"]))';
+    for (const [file, css, hovers] of [
+      ["a.css", ".btn:disabled { opacity: .5; }\n.toolbar .btn:hover { color: red; }\n.btn:active { color: blue; }", 1],
+      ["a.css", "button:disabled { opacity: .5; }\nbutton:hover, .x > button.primary:hover { color: red; }", 2],
+      ["a.css", ".btn { color: red; &:disabled { opacity: .5; } &:hover { color: blue; } }", 1],
+      ["a.scss", ".btn {\n  &:disabled { opacity: .5; }\n  &:hover,\n  &.primary:hover { color: blue; &.on { color: red; } }\n  &-danger:hover { color: red; }\n}", 3],
+      ["a.css", ".btn:disabled { opacity: .5; }\n.btn:hover { @apply bg-blue-700; }", 1],
+      ["a.vue", "<template><b /></template>\n<style scoped>\n.btn:disabled { opacity: .5; }\n@media (hover: hover) { .btn:hover { color: red; } }\n</style>", 1],
+    ]) {
+      const { after } = applyTo("r14-72b", { [file]: css }, { rules: ["no-hover-on-disabled"] });
+      assert.equal(after[file].split(GUARD).length - 1, hovers, `R14-tokens-72: ${after[file]}`);
+      assert.equal(after[file].split(`:hover${GUARD}`).length - 1, hovers, `R14-tokens-72: ${after[file]}`);
+      assert.equal(after[file].replaceAll(GUARD, ""), css, "R14-tokens-72: the specificity of each selector is what it was");
+    }
+  });
+
+  section("r14-tokens-74", () => {
+    // R14-tokens-74: a rule for something else than the hovered control can show why the control is disabled, so it is listed.
+    const base = "button:disabled { opacity: .5; }\n";
+    for (const [rule, isEdited] of [
+      ["button:hover { color: red; }", true],
+      [".bar button:not(.a > .b):hover { color: red; }", true],
+      ["button:is(:hover, :focus) { color: red; }", true],
+      ["button:hover .tip { display: block; }", false],
+      ["button:hover + .tip { display: block; }", false],
+      ["button:hover ~ button { color: red; }", false],
+      ["button:hover::after { content: attr(title); }", false],
+      ["button:hover:after { content: attr(title); }", false],
+      ["button:has(svg:hover) { color: red; }", false],
+      ["button:hover, button:hover .tip { color: red; }", false],
+      ["button { &:hover { color: red; .tip { display: block; } } }", false],
+    ]) {
+      const { after, reasons } = applyTo("r14-74", { "a.css": base + rule }, { rules: ["no-hover-on-disabled"] });
+      assert.equal(after["a.css"] !== base + rule, isEdited, `R14-tokens-74: ${after["a.css"]}`);
+      assert.equal(reasons.some((x) => /something other than the hovered control/.test(x)), !isEdited, `R14-tokens-74: ${rule}: ${reasons}`);
+      const found = scanUiContent(base + rule, "a.css", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-hover-on-disabled");
+      assert.ok(found.length > 0 && (isEdited || !found.every((f) => findingFixPlannable(f) === true)), `R14-tokens-74: the check hint: ${rule}`);
+    }
+    // The focus and the sound can be the point of a page.
+    for (const [rule, markup, advice] of [
+      ["a11y-no-autofocus", '<input aria-label="q" autofocus tabindex="0">', /does not remove autofocus, .*remove it where the focus moves when the page loads/],
+      ["no-autoplay-unmuted", '<video autoplay src="a.mp4"></video>', /does not mute a video, .*add muted \(and playsinline\), or remove autoplay/],
+    ]) {
+      const { after, reasons } = applyTo("r14-74", { "a.html": markup }, { rules: [rule] });
+      assert.equal(after["a.html"], markup, "R14-tokens-74");
+      assert.ok(reasons.length === 1 && advice.test(reasons[0]), `R14-tokens-74: ${reasons}`);
+      assert.equal(RULE_METADATA[`dsaf/${rule}`].fixable, false, "R14-tokens-74: the check hint does not count it");
+    }
   });
 
   section("r14-tokens-5", () => {
@@ -4564,31 +4552,27 @@ export function runSelfTest({
     }
   });
 
-  section("tabindex-autofocus", () => {
-    // JSX tabIndex/autoFocus: a rule named with --rule is planned even when the default profile reports it at Reflex.
+  section("tabindex", () => {
+    // JSX tabIndex: a rule named with --rule is planned even when the default profile reports it at Reflex.
     {
       const jx = join(scratch, "jsx-tab");
       mkdirSync(join(jx, ".git"), { recursive: true });
-      writeFileSync(join(jx, "App.tsx"), 'export const App = () => <main><button tabIndex={5}>Go</button><input aria-label="q" autoFocus /></main>;\n');
+      writeFileSync(join(jx, "App.tsx"), 'export const App = () => <main><button tabIndex={5}>Go</button></main>;\n');
       assert.equal(planFloorFixes(jx, { dsCss: false, profile: "wcag22-aa" }).patchesPlanned, 0, "default profile: a11y-positive-tabindex is Reflex, not planned without --rule");
       const jxTab = planFloorFixes(jx, { dsCss: false, profile: "wcag22-aa", rules: ["dsaf/a11y-positive-tabindex"] });
       assert.equal(jxTab.patchesPlanned, 1);
       assert.match(jxTab.files[0].patches[0].summary, /tabIndex=5 with 0/);
-      const jxAf = planFloorFixes(jx, { dsCss: false, profile: "wcag22-aa", rules: ["a11y-no-autofocus"] });
-      assert.match(jxAf.files[0].patches[0].summary, /Remove autoFocus attribute/);
       assert.equal(planFloorFixes(jx, { dsCss: false, profile: "wcag22-aa", rules: ["a11y-positive-tabindex"], config: { rules: { "dsaf/a11y-positive-tabindex": "warn" } } }).patchesPlanned, 0, "config warn still excludes");
     }
   });
 
   section("hardening", () => {
-    // Hardening regressions: applyGatePolicy on tokens, shared exemptions, CRLF, encoding, HTML autofocus="false", --apply --dry-run, --rule exit
+    // Hardening regressions: applyGatePolicy on tokens, shared exemptions, CRLF, encoding, --apply --dry-run, --rule exit
     {
       const hr = join(scratch, "hardening-reg");
       mkdirSync(join(hr, ".git"), { recursive: true });
       writeFileSync(join(hr, "tokens.css"), ":root { --color-brand: #ff0000; }\n");
       writeFileSync(join(hr, "app.css"), ".bad { color: #ff0000; }\n.ok { transition: 80ms ease; transition-property: color; } .badfv:focus-visible { outline: none; }\n.layer { position: fixed; width: 100vw; }\n");
-      writeFileSync(join(hr, "page.html"), '<!doctype html><html lang="en"><head><title>T</title></head><body><input autofocus="false" aria-label="N" /></body></html>\n');
-      writeFileSync(join(hr, "modal.tsx"), 'export const M = () => <><dialog><input autoFocus aria-label="D" /></dialog><input autoFocus aria-label="B" /></>;\n');
       writeFileSync(join(hr, "cr.css"), ".btn:focus { outline: none; }\r\n");
 
       // Config off excludes hardcoded-color even when --rule is not overriding, while shared-line exemptions skip .ok and .layer
@@ -4609,20 +4593,9 @@ export function runSelfTest({
       assert.equal(crApplied.afterFloor, 0);
       assert.ok(readFileSync(join(hr, "cr.css"), "utf8").includes("\r\n.btn:focus-visible"), "CRLF must be preserved");
 
-      // Shared line exemption: dialog autoFocus untouched while outside autoFocus removed; HTML autofocus="false" removed
-      const mdRes = applyFloorFixes(join(hr, "modal.tsx"), { dryRun: false, dsCss: false });
-      assert.equal(mdRes.afterFloor, 0);
-      const mdOut = readFileSync(join(hr, "modal.tsx"), "utf8");
-      assert.ok(mdOut.includes('<dialog><input autoFocus aria-label="D" /></dialog>'), "autoFocus inside <dialog> must remain untouched");
-      assert.ok(mdOut.includes('<input  aria-label="B" />') || mdOut.includes('<input aria-label="B" />'), "autoFocus outside <dialog> must be removed");
-
-      const pgRes = applyFloorFixes(join(hr, "page.html"), { dryRun: false, dsCss: false });
-      assert.equal(pgRes.afterFloor, 0);
-      assert.ok(!readFileSync(join(hr, "page.html"), "utf8").includes("autofocus"), "HTML autofocus=\"false\" must be removed");
-
       // Binary/UTF-16 protection
       const u16 = join(hr, "u16.html");
-      const u16Text = '<!doctype html><html lang="en"><head><title>T</title></head><body><input autofocus /></body></html>\n';
+      const u16Text = '<!doctype html><html lang="en"><head><title>T</title></head><body><button class="outline-none">x</button></body></html>\n';
       writeFileSync(u16, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(u16Text, "utf16le")]));
       const u16Plan = planFloorFixes(u16, { dsCss: false });
       assert.equal(u16Plan.patchesPlanned, 0);
@@ -4687,7 +4660,7 @@ export function runSelfTest({
       assert.equal(readFileSync(join(r1HlDir, "a.css"), "utf8"), ".a:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }\n");
       assert.equal(readFileSync(r1HlOutside, "utf8"), ".b:focus-visible { outline: none; }\n", "C-21: the other name of the file is untouched");
 
-      // R14-tokens-9: Stylus, indented Sass and Less blocks are not edited, and one run removes every copy of an attribute
+      // R14-tokens-9: Stylus, indented Sass and Less blocks are not edited, and one run changes every copy of an attribute
       const smallDir = join(scratch, "r14-small");
       mkdirSync(join(smallDir, ".git"), { recursive: true });
       const langVue = ["stylus", "sass", "less", "scss"].map((l) => `<style lang="${l}">\n.${l}:focus-visible { outline: none; }\n</style>\n`).join("");
@@ -4696,8 +4669,8 @@ export function runSelfTest({
       assert.equal(readFileSync(join(smallDir, "a.vue"), "utf8"), langVue.replace(".scss:focus-visible { outline: none; }", ".scss:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }"));
       assert.deepEqual(langRes.manualSkipped.map((sk) => sk.reason), ["stylus", "sass", "less"].map((l) => `dsaf fix does not edit <style lang="${l}">; fix by hand`));
       const dupAttr = (attrs) => `<!doctype html><html lang="en"><head><title>t</title></head><body><main><input${attrs} aria-label="a"></main></body></html>\n`;
-      writeFileSync(join(smallDir, "d.html"), dupAttr(' autofocus AUTOFOCUS  autofocus="x" tabindex="3" tabindex="4"'));
-      const dupOpts = { dryRun: false, dsCss: false, rules: ["a11y-no-autofocus", "a11y-positive-tabindex"] };
+      writeFileSync(join(smallDir, "d.html"), dupAttr(' tabindex="3" tabindex="4"'));
+      const dupOpts = { dryRun: false, dsCss: false, rules: ["a11y-positive-tabindex"] };
       applyFloorFixes(join(smallDir, "d.html"), dupOpts);
       assert.equal(readFileSync(join(smallDir, "d.html"), "utf8"), dupAttr(' tabindex="0" tabindex="0"'));
       const dupAgain = applyFloorFixes(join(smallDir, "d.html"), dupOpts);
@@ -4756,7 +4729,7 @@ export function runSelfTest({
       assertGrowth("R14-tokens-18", (n, attempt) => {
         const fp = join(keepDir, `rows${n}-${attempt}.tsx`);
         writeFileSync(fp, `const A${attempt} = () => (<div>\n${'<button className={cn("hover:bg-red-500 disabled:opacity-50", on && "mt-1")} />\n'.repeat(n)}</div>);\n`);
-        return () => assert.equal(planFloorFixes(fp, { dsCss: false, rules: ["no-hover-on-disabled"] }).patchesPlanned, n);
+        return () => assert.equal(planFloorFixes(fp, { dsCss: false, rules: ["no-hover-on-disabled"] }).manualSkipped.length, n);
       }, 400, 6400, 22);
 
       // C-31 / #23-8: DSAF_MAX_FILE_BYTES does not conflict with locked: ["maxFileSize"] unset
@@ -4894,11 +4867,11 @@ export function runSelfTest({
         writeFileSync(join(c304Tok, "dsaf.config.json"), JSON.stringify(c304Cfg));
         writeFileSync(join(c304Tok, "tokens.css"), ":root { --danger: #ff0000; }\n");
         writeFileSync(join(c304Tok, "a.css"), ".a { color: red; }\n");
-        const c304PlanTok = planFloorFixes(c304Tok, { dsCss: false, config: c304Cfg });
+        const c304PlanTok = planFloorFixes(c304Tok, { dsCss: false, config: c304Cfg, rules: ["named-color"] });
         assert.equal(c304PlanTok.beforeFloor, 1, "C3-04: beforeFloor must include Floor-promoted dsaf/named-color when fixable");
         assert.equal(c304PlanTok.filesWithFloor, 1);
         assert.equal(c304PlanTok.filesPlanned, 1);
-        const c304CliTok = spawnSync(process.execPath, [fixCliPath, c304Tok, "--apply", "--json"], { encoding: "utf8" });
+        const c304CliTok = spawnSync(process.execPath, [fixCliPath, c304Tok, "--apply", "--rule", "named-color", "--json"], { encoding: "utf8" });
         assert.equal(c304CliTok.status, 0, `C3-04 clean control: fixed Floor-promoted dsaf/named-color exits 0: ${c304CliTok.stdout}\n${c304CliTok.stderr}`);
         const c304CliTokDoc = JSON.parse(c304CliTok.stdout);
         assert.equal(c304CliTokDoc.beforeFloor, 1);
@@ -4911,10 +4884,10 @@ export function runSelfTest({
         writeFileSync(join(c304Dedup, "dsaf.config.json"), JSON.stringify(c304DedupCfg));
         writeFileSync(join(c304Dedup, "tokens.css"), ":root { --danger: #ff0000; }\n");
         writeFileSync(join(c304Dedup, "a.css"), ".a { color: red; border-color: #123456; }\n");
-        const c304DedupPlan = planFloorFixes(c304Dedup, { dsCss: false, config: c304DedupCfg });
+        const c304DedupPlan = planFloorFixes(c304Dedup, { dsCss: false, config: c304DedupCfg, rules: ["named-color", "hardcoded-color"] });
         assert.equal(c304DedupPlan.beforeFloor, 2, "C3-04 dedup: checkTarget + scanTarget hardcoded-color must not double-count");
         assert.equal(c304DedupPlan.filesWithFloor, 1);
-        const c304DedupApplied = applyFloorFixes(c304Dedup, { dryRun: false, dsCss: false, config: c304DedupCfg });
+        const c304DedupApplied = applyFloorFixes(c304Dedup, { dryRun: false, dsCss: false, config: c304DedupCfg, rules: ["named-color", "hardcoded-color"] });
         assert.equal(c304DedupApplied.beforeFloor, 2);
         assert.equal(c304DedupApplied.afterFloor, 1, "C3-04 dedup: only unfixed #123456 remains after fixing red");
       }
@@ -5580,6 +5553,6 @@ export function runSelfTest({
   });
 
   if (finish() !== 0) return 1;
-  console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
+  console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind remediation)");
   return 0;
 }

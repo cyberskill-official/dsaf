@@ -59,7 +59,7 @@ npx @cyberskill/dsaf setup . --with-hook --with-ci --with-auto-update
 | `dsaf_design_md_diff` | Semantically diff two `DESIGN.md` files for token and contrast regressions | `base`, `head` |
 | `dsaf_figma_diff` | Compare Defined tokens, Designed Figma variables, and Shipped runtime CSS | `tokens` + (`figma` or `runtime`) |
 | `dsaf_hook_check` | Fast Floor and Reflex static scanner (focus outlines, unnamed controls, ARIA mismatches); the token-scan rules (`dsaf/named-color`, `dsaf/off-grid-spacing`, `dsaf/off-scale-*`, `dsaf/tailwind-theme-contract`) run only in `dsaf_audit` and `dsaf_tokens` | `target` |
-| `dsaf_fix_preview` | Read-only dry-run preview of deterministic Floor remediations and hardcoded-color token replacements (optional `allowNear: true` also plans near token matches, like `dsaf fix --allow-near`; optional `lang`, such as `"en"`, plans a missing `<html lang>`, like `dsaf fix --lang`) | `target` |
+| `dsaf_fix_preview` | Read-only dry-run preview of deterministic Floor remediations (with `rule: ["hardcoded-color"]`, replacements of hardcoded colors with their token, and with `allowNear: true` also of near matches, like `dsaf fix --allow-near`; optional `lang`, such as `"en"`, plans a missing `<html lang>`, like `dsaf fix --lang`) | `target` |
 | `dsaf_personas` | Signal-driven Multi-Axis Persona Matrix generator merged with `.dsaf/personas.custom.json` | `target` |
 | `dsaf_ds_manifest` | Non-scoring machine-readable design system contract (`dsaf-ds-manifest/1`) | `target` |
 | `dsaf_rules_for` | Route only the rules, token prefixes, and `DESIGN.md` constraints matching touched paths | `target` (`paths` or `diffBase`) |

@@ -805,11 +805,13 @@ export async function runMcpSelfTest({
         return JSON.parse(res.result.content[0].text);
       };
       const nearPatches = (plan) => plan.files.flatMap((f) => f.patches).filter((p) => p.ruleId === "dsaf/hardcoded-color");
-      const nearDefault = await previewNear({});
+      const rule = ["hardcoded-color"];
+      assert.equal(nearPatches(await previewNear({ allowNear: true })).length, 0, "a color is replaced only when rule names it");
+      const nearDefault = await previewNear({ rule });
       assert.equal(nearPatches(nearDefault).length, 0, "near match is not planned by default");
       assert.ok(nearDefault.manualSkipped.some((m) => /near match .*--allow-near/.test(m.reason)), "near match is listed with the opt-in");
-      const nearOn = await previewNear({ allowNear: true });
-      assert.equal(nearPatches(nearOn).length, 1, "allowNear: true plans the near match");
+      const nearOn = await previewNear({ rule, allowNear: true });
+      assert.equal(nearPatches(nearOn).length, 1, "allowNear: true with rule plans the near match");
       assert.match(nearPatches(nearOn)[0].summary, /#1e4ed9 with var\(--color-brand, #1e4ed9\) \(near token match\)/);
       assert.equal(readFileSync(join(nearDir, "app.css"), "utf8"), nearCss, "dsaf_fix_preview never writes");
       // R14-tokens-17: `lang`, like `dsaf fix --lang`, plans the missing <html lang>.

@@ -28,10 +28,10 @@ npx @cyberskill/dsaf tokens . --json --out audit-output/tokens.json
 
 A token file lists text colors and surface colors but rarely says which are drawn together. `dsaf/dtcg-contrast-fail` (`Floor`) fails only for a pair that something shows to be used:
 
-- **`on-<role>` names.** `text.on-primary` or `onPrimary` is text on `primary` (`bg.primary`, `button.primary.bg`). `on-surface` and `on-background` are text on the page and its plain surfaces. This is the clearest form; use it for every filled surface.
-- **A text named after its fill.** `card-foreground`, `cardForeground`, `card-fg` or `card.contrastText` on `card` (`card.DEFAULT`, `background.card`), `success-content` on `success`, `btn-color` on `btn-bg`, `danger-text-emphasis` on `danger-bg-subtle`. This is always checked. A number is a part of the name: `accent-1-foreground` is text on `accent-1`, not on `accent-2` or `accent`. The one exception is `accent-contrast`, which is text on `accent-9` of a Radix scale when there is no `accent`. A text without a state is also text on the hover, active, pressed and focus fill (`button-text` on `button-bg-hover`) unless that state has a text of its own. A name that is a text only because of its fill (`success-color`, `success-content`) counts on that fill only, not on the page.
-- **The same component or prefix.** `button.text` with `button.bg`, `alert.danger.text` with `alert.danger.bg`, `text.tooltip` with `bg.tooltip`.
-- **Page text on the page.** Text that is not named after another surface (`text.default`, `text.secondary`, `text.link`, `muted-foreground`) on the page and its plain surfaces: `bg`, `bg.page`, `surface.default`, `canvas`, `card`, `panel`, and raised, sunken or overlay levels.
+- **The same name.** DSAF splits both names into words (group path, dashes, camel case, digits). It takes away the word that says "text", the word that says "fill" and the words for the normal state. When the words that are left are the same, in any order, the two are a pair: `card-foreground` on `card`, `onPrimary` on `primary`, `text.button.primary` on `bg.button.primary`, `accent-1-foreground` on `accent-1`. Names that differ in any other word are at most possible pairs: `text.button.primary` on `bg.button.secondary`, or `brand-foreground-1` on `brand-background`.
+- **The same state.** `button-text-hover` is text on `button-bg-hover` only. A text without a state is also text on the hover, active, pressed and focus fill, unless this state has a text of its own.
+- **A pair of a known system.** The second table below has the pairs of well-known systems whose names differ, such as `red.contrast` on `red.solid`.
+- **Page text on the page.** `text.default`, `text.link` or `muted-foreground` on `bg.page`, `surface.raised` and other plain surfaces, by the lists in the first table. A surface that has a text of its own, such as `card` with `card-foreground`, takes no page text, unless the second table says so.
 - **A declaration.** When the names do not say it, list the surfaces in the text token (or the texts in the surface token):
 
 ```json
@@ -50,7 +50,55 @@ A token file lists text colors and surface colors but rarely says which are draw
 
 A declared token that does not exist is reported as `dsaf/dtcg-unresolved-ref`.
 
-Every other text and surface combination below `4.5:1`, such as `text.primary` on `bg.danger`, is a possible pair. `dsaf/dtcg-contrast-possible` lists them as one `Finish` note per text token, and the JSON report has them in `dtcgModes.contrast.possiblePairs`. They never gate. `dsaf/token-syntax-contrast` uses the same page surfaces when the file defines no code surface.
+The words that DSAF knows:
+
+| Words | Used for |
+|---|---|
+| `on` | A text, on a fill with or without a fill word. Material 3: `on-primary` on `primary` |
+| `foreground` | A text, on a fill with or without a fill word. shadcn/ui, HeroUI: `card-foreground` on `card` |
+| `contrast-text` | A text, on a fill with or without a fill word. MUI: `primary.contrastText` |
+| `text`, `fg`, `ink`, `title`, `heading`, `subtitle`, `caption`, `copy` | A text, on a fill with a fill word. Primer: `fgColor-muted` on `bgColor-muted`; Atlassian: `color.text.danger` on `color.background.danger` |
+| `content` | A text, on a fill without a fill word. daisyUI: `success-content` on `success` |
+| `contrast` | A text, on a fill without a fill word. Radix Themes: `accent-contrast` |
+| `color` | A text, on a fill with a fill word. Bootstrap: `btn-color` on `btn-bg`; Carbon: `tag-color-red` on `tag-background-red` |
+| `bg`, `background`, `surface`, `fill` | A fill |
+| `default`, `rest`, `base` | The normal state, left out |
+| `hover`, `hovered`, `active`, `pressed`, `focus`, `focused` | States |
+| `color`, `colors`, `colour`, `colours`, `component`, `components`, `semantic`, `semantics`, `theme`, `themes`, `token`, `tokens`, `sys`, `system`, `alias`, `aliases`, `core`, `global`, `ui`, `ds`, `ref`, `foundation`, `foundations` | Left out |
+| `white`, `black`, `light`, `dark`, `primary`, `secondary`, `tertiary`, `quaternary` | Alone after `text` or `fg`: how the text looks or ranks, not its fill |
+| `muted-foreground`, `on-surface`, `on-background`; `text`, `fg`, `foreground`, `ink`, `title`, `heading`, `subtitle`, `caption`, `copy`, alone or with `default`, `base`, `main`, `neutral`, `body`, `paragraph`, `label`, `content`, `primary`, `secondary`, `tertiary`, `quaternary`, `muted`, `subtle`, `subtlest`, `subdued`, `weak`, `faint`, `strong`, `emphasis`, `link`, `links`, `hover`, `visited`, `accent`, `brand`, `danger`, `error`, `critical`, `destructive`, `attention`, `warning`, `warn`, `success`, `positive`, `negative`, `info`, `notice`, `help`, `helper`, `hint`, `placeholder` | Page text |
+| `bg`, `background`, `surface`, `canvas`, `card`, `panel`, `layer`, alone or with `default`, `base`, `main`, `page`, `body`, `app`, `root`, `screen`, `site`, `content`, `paper`, `elevation`, `raised`, `sunken`, `elevated`, `overlay`, `container`, `lowest`, `lower`, `low`, `high`, `higher`, `highest`, `variant`, `dim`, `bright`, `1`, `2`, `3`, `4`, `5` | Page surface |
+
+The pairs of known systems, where X stands for one or more words:
+
+| System | Text | Fill | |
+|---|---|---|---|
+| shadcn/ui | `muted-foreground` | `card`, `popover` | a pair |
+| a `brand` group | `on-X` | `brand-X` | a pair |
+| Material 3 | `on-surface`, `on-surface-variant` | `surface`, `surface-dim`, `surface-bright`, `surface-container`, `surface-container-lowest`, `surface-container-low`, `surface-container-high`, `surface-container-highest` | a pair |
+| Material 3 | `on-X-fixed-variant` | `X-fixed` | a pair |
+| MUI | `X-contrast-text` | `X-main` | a pair |
+| Radix Themes | `X-contrast` | `X-9` | a pair |
+| Chakra UI | `X-contrast` | `X-solid` | a pair |
+| Chakra UI | `X-fg` | `X-subtle` | a pair |
+| Mantine | `X-contrast` | `X-filled` | a pair |
+| Mantine | `X-light-color` | `X-light` | a pair |
+| daisyUI | `base-content` | `base-100`, `base-200`, `base-300` | a pair |
+| Bootstrap | `X-text-emphasis` | `X-bg-subtle` | a pair |
+| Primer | `fg-on-emphasis` | `bg-emphasis`, `bg-X-emphasis` | a pair |
+| Primer | `fg-X` | `bg-X-muted` | a pair |
+| Fluent UI | `neutral-foreground-on-X` | `X-background` | a pair |
+| Atlassian | `text-inverse` | `background-X-bold` | a pair |
+| Atlassian | `text-X-inverse` | `background-X-bold` | a pair |
+| Atlassian | `text-accent-X-bolder` | `background-accent-X-subtle` | a pair |
+| Atlassian | `text-accent-X-bolder` | `background-accent-X-bolder` | no pair |
+| Atlassian | `text-inverse` | `background-warning-bold` | no pair |
+| Bootstrap | `tertiary-color` | `tertiary-bg` | no pair |
+| Fluent UI | `neutral-foreground-4` | `neutral-background-4` | no pair |
+| Fluent UI | `status-X-foreground-3`, `palette-X-foreground-3` | `status-X-background-3`, `palette-X-background-3` | no pair |
+| Fluent UI | `brand-foreground-inverted` | `brand-background-inverted` | no pair |
+
+Every other text and surface combination below `4.5:1`, such as `text.primary` on `bg.danger`, is a possible pair, unless one of the two already has a partner by its name (`button.ink` with `button.bg`), or the text names another component or fill. `dsaf/dtcg-contrast-possible` lists them as one `Finish` note per text token, and the JSON report has them in `dtcgModes.contrast.possiblePairs`. They never gate. `dsaf/token-syntax-contrast` uses the same page surfaces when the file defines no code surface.
 
 ### Exporting normalized tokens
 

@@ -2409,8 +2409,8 @@ export function renderCheckSummary(summary) {
   }
   // `fix --dry-run` is suggested only when a reported finding would be planned by it: its rule has an automatic fix
   // (rule-metadata.mjs `fixable`) and, like fix-floor.mjs, the finding is Floor or was not demoted by the profile or
-  // config. For rules whose findings tell their own fixable form (a hardcoded color's `tokenFix` marker, a
-  // focus-outline-keyboard-only Tailwind ring token versus a CSS `:focus` rule), the finding-level predicate
+  // config. For rules whose findings tell their own fixable form (a
+  // focus-outline-keyboard-only Tailwind ring token versus a CSS `:focus` rule; a color is only listed without --rule), the finding-level predicate
   // fix-floor.mjs plans with decides (token-fix.mjs `findingFixPlannable`). The planner itself does not run here, so
   // `check` stays as fast as before.
   const fixableCount = findings.filter((f) => {

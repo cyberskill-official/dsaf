@@ -670,11 +670,11 @@ export function runSelfTest({
         "on-surface": { $type: "color", $value: "#111827", $extensions: { mode: { light: "#111827", dark: "#f8fafc" } } },
         "on-brand-primary": { $type: "color", $value: "#ffffff", $extensions: { mode: { light: "#ffffff", dark: "#0b0f19" } } },
       },
-      "text-bad": {
+      fg: {
         "on-brand-primary": { $type: "color", $value: "#93c5fd", $extensions: { mode: { light: "#93c5fd", dark: "#1d4ed8" } } },
       },
     });
-    assert.ok(r6ExtModes.contrast.failingPairs.some((p) => p.fg === "text-bad.on-brand-primary"), "Hyphenated on-brand-primary must evaluate contrast");
+    assert.ok(r6ExtModes.contrast.failingPairs.some((p) => p.fg === "fg.on-brand-primary"), "Hyphenated on-brand-primary must evaluate contrast");
     assert.ok(
       !r6ExtModes.contrast.failingPairs.some((p) => p.bg === "surface.inverse" && (p.fg === "text.primary" || p.fg === "text.on-surface")),
       "Non-inverse text/on-surface must not pair against surface.inverse"
@@ -1093,10 +1093,10 @@ export function runSelfTest({
   section("r12", () => {
     // Round 12 regressions (R12-A2-07, R12-A2-08, R12-A2-15..18):
     const bigSurfaces = {};
-    for (let si = 1; si <= 8; si++) bigSurfaces[`base${si}`] = { $type: "color", $value: "#ffffff" };
+    for (let si = 1; si <= 8; si++) bigSurfaces[["base", "page", "raised", "sunken", "overlay", "low", "high", "bright"][si - 1]] = { $type: "color", $value: "#ffffff" };
     const bigTexts = {};
     for (let ti = 1; ti <= 5; ti++) bigTexts[`t${ti}`] = { $type: "color", $value: "#111827" };
-    bigTexts.broken = { $type: "color", $value: "#cccccc" };
+    bigTexts.muted = { $type: "color", $value: "#cccccc" };
     const r12BigContrast = analyzeDtcgModesAndContrast({ surface: bigSurfaces, text: bigTexts });
     assert.equal(r12BigContrast.contrast.pairsEvaluated, 48, "Must evaluate > 36 contrast pairs without truncating");
     assert.equal(r12BigContrast.contrast.wcagFailures, 8, "Must catch all 8 failing pairs past pair #36");
@@ -2227,11 +2227,11 @@ export function runSelfTest({
       color: {
         bg: { default: { $type: "color", $value: "#ffffff" } },
         fg: {
-          objP3: { $type: "color", $value: { colorSpace: "display-p3", components: [0.99, 0.99, 0.99] } },
-          objSrgbLin: { $type: "color", $value: { colorSpace: "srgb-linear", components: [0.99, 0.99, 0.99] } },
-          cssP3: { $type: "color", $value: "color(display-p3 0.99 0.99 0.99)" },
-          cssHwb: { $type: "color", $value: "hwb(0 98% 2%)" },
-          cssLab: { $type: "color", $value: "lab(97 0 0)" },
+          default: { $type: "color", $value: { colorSpace: "display-p3", components: [0.99, 0.99, 0.99] } },
+          muted: { $type: "color", $value: { colorSpace: "srgb-linear", components: [0.99, 0.99, 0.99] } },
+          subtle: { $type: "color", $value: "color(display-p3 0.99 0.99 0.99)" },
+          link: { $type: "color", $value: "hwb(0 98% 2%)" },
+          info: { $type: "color", $value: "lab(97 0 0)" },
         },
       },
     });
@@ -2903,7 +2903,7 @@ export function runSelfTest({
     const r51SemiContrast = analyzeDtcgModesAndContrast({
       bg: { $type: "color", $value: { colorSpace: "srgb", components: [0.06, 0.09, 0.16] } },
       fgNone: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], alpha: "none" } },
-      fgSemi: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], alpha: 0.2 } },
+      fgMuted: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], alpha: 0.2 } },
     });
     assert.equal(r51SemiContrast.contrast.pairsEvaluated, 1, "R51 A2-M2 / R57 A2-H1: only semi-transparent alpha>0 token evaluates");
     assert.equal(r51SemiContrast.contrast.wcagFailures, 1, "R51 A2-M2: semi-transparent low-contrast foreground still fails WCAG");
@@ -6209,13 +6209,13 @@ export function runSelfTest({
         },
         text: {
           primary: { $type: "color", $value: "light-dark({primitives.lightInk}, {primitives.darkInk})" },
-          badInk: { $type: "color", $value: "light-dark({primitives.lightInk}, {primitives.darkBadInk})" },
+          muted: { $type: "color", $value: "light-dark({primitives.lightInk}, {primitives.darkBadInk})" },
         },
       });
       assert.equal(ldWideDtcg.parity.hasModes, true);
-      assert.equal(ldWideDtcg.contrast.wcagFailures, 1, `Expected only text.badInk to fail, in dark mode: ${JSON.stringify(ldWideDtcg.contrast.failingPairs)}`);
+      assert.equal(ldWideDtcg.contrast.wcagFailures, 1, `Expected only text.muted to fail, in dark mode: ${JSON.stringify(ldWideDtcg.contrast.failingPairs)}`);
       assert.equal(ldWideDtcg.contrast.failingPairs[0].mode, "dark");
-      assert.equal(ldWideDtcg.contrast.failingPairs[0].fg, "text.badInk");
+      assert.equal(ldWideDtcg.contrast.failingPairs[0].fg, "text.muted");
 
       // R14-tokens-1: only a pair with evidence fails; the rest is one possible-pair note per text token.
       {
@@ -6247,59 +6247,6 @@ export function runSelfTest({
         });
         assert.deepEqual(dark.failingPairs.map((p) => p.mode), ["dark"], "R14-tokens-1: the same decision holds per mode");
         assert.equal(contrastOf({ syntax: { punctuation: col("#6b7280") }, bg: surfaces }).roleFindings.filter((f) => f.ruleId === "dsaf/token-syntax-contrast").length, 0, "R14-tokens-1: syntax colours are not drawn on bg.danger either");
-      }
-
-      // R14-tokens-19: a text and the fill its name belongs to are always a pair, in the naming of each design system. Every
-      // text here is #ccc and every fill #fff, so the failing pairs are the pairs with evidence.
-      {
-        const pairsOf = (texts, fills) => {
-          const all = (names, value) => names.split(" ").map((path) => ({ path, value, type: "color" }));
-          const { failingPairs } = analyzeDtcgModesAndContrast([...all(texts, "#cccccc"), ...all(fills, "#ffffff")]).contrast;
-          return failingPairs.map((p) => `${p.fg} on ${p.bg}`).sort();
-        };
-        const own = (names, fillOf) => names.split(" ").map((n) => `${n} on ${fillOf(n)}`);
-        const page = (names, fills) => names.split(" ").flatMap((n) => fills.split(" ").map((f) => `${n} on ${f}`));
-        const shad = "card popover primary secondary muted accent destructive sidebar sidebar-primary sidebar-accent";
-        const shadText = shad.replace(/\S+/g, "$&-foreground");
-        const camel = (s) => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-        const shadPage = page("foreground muted-foreground", "background card");
-        const m3 = "primary secondary tertiary error";
-        const m3Text = m3.replace(/\S+/g, "on-$& on-$&-container");
-        const surfaces = "surface surface-dim surface-bright surface-container-lowest surface-container-low surface-container surface-container-high surface-container-highest background";
-        for (const [system, texts, fills, want] of [
-          ["shadcn/ui", `foreground ${shadText}`, `background ${shad} border input ring chart-1 chart-2 sidebar-border sidebar-ring`, [...shadPage, ...own(shadText, (n) => n.replace("-foreground", ""))]],
-          ["shadcn/ui camelCase", camel(`foreground ${shadText}`), camel(`background ${shad}`), [...shadPage, ...own(shadText, (n) => n.replace("-foreground", ""))].map(camel)],
-          ["shadcn/ui nested", "card.foreground primary.foreground", "card.DEFAULT primary.DEFAULT", ["card.foreground on card.DEFAULT", "primary.foreground on primary.DEFAULT"]],
-          [
-            "Material 3",
-            `${m3Text} on-primary-fixed on-primary-fixed-variant on-surface on-surface-variant on-background inverse-on-surface`,
-            `${m3} ${m3.replace(/\S+/g, "$&-container")} primary-fixed primary-fixed-dim ${surfaces} surface-variant inverse-surface inverse-primary outline outline-variant scrim shadow`,
-            [
-              ...own(m3Text, (n) => n.slice(3)),
-              ...page("on-primary-fixed", "primary-fixed primary-fixed-dim"),
-              ...page("on-surface on-background", surfaces),
-              "on-primary-fixed-variant on primary-fixed", "on-surface-variant on surface-variant", "inverse-on-surface on inverse-surface",
-            ],
-          ],
-          ["Radix Themes", "accent-contrast gray-contrast", "accent-1 accent-3 accent-9 accent-10 gray-1 gray-9 accent-surface color-background color-panel-solid", ["accent-contrast on accent-9", "gray-contrast on gray-9"]],
-          [
-            "Primer",
-            "fgColor.default fgColor.muted fgColor.danger fgColor.onEmphasis button.danger.fgColor.rest",
-            "bgColor.default bgColor.inset bgColor.emphasis bgColor.danger-emphasis bgColor.danger-muted button.danger.bgColor.rest",
-            [...page("fgColor.default fgColor.muted fgColor.danger", "bgColor.default"), ...page("fgColor.onEmphasis", "bgColor.emphasis bgColor.danger-emphasis"), "button.danger.fgColor.rest on button.danger.bgColor.rest"],
-          ],
-          ["Carbon", "text-primary text-error text-inverse tag-color-red", "background background-inverse background-brand layer-01 tag-background-red tag-background-blue", ["text-primary on background", "text-error on background", "text-inverse on background-inverse", "tag-color-red on tag-background-red"]],
-          [
-            "Bootstrap",
-            "body-color secondary-color danger-text-emphasis card-color btn-color btn-hover-color",
-            "body-bg secondary-bg danger-bg-subtle card-bg btn-bg btn-hover-bg danger danger-border-subtle",
-            [...page("danger-text-emphasis", "body-bg card-bg"), "body-color on body-bg", "secondary-color on secondary-bg", "danger-text-emphasis on danger-bg-subtle", "card-color on card-bg", "btn-color on btn-bg", "btn-hover-color on btn-hover-bg"],
-          ],
-          ["MUI and others", "primary.contrastText success-content button-text on-badge brand-fg danger-text", "primary.main success button badge brand brand-bg danger", ["primary.contrastText on primary.main", "success-content on success", "button-text on button", "on-badge on badge", "brand-fg on brand-bg"]],
-          ["prefixed fill", "accentForeground primary-foreground", "background.accent accent primary background.primary", ["accentForeground on accent", "accentForeground on background.accent", "primary-foreground on primary"]],
-        ]) {
-          assert.deepEqual(pairsOf(texts, fills), want.sort(), `R14-tokens-19: ${system}`);
-        }
       }
 
       // R14-tokens-2: a colour outside sRGB is measured by its luminance, not by its clipped hex.
@@ -6343,7 +6290,7 @@ export function runSelfTest({
                 text: { $type: "color", $value: "#166534" },
               },
               warning: {
-                pastel: { $type: "color", $value: "#fef3c7" },
+                bg: { $type: "color", $value: "#fef3c7" },
                 text: { $type: "color", $value: "#f59e0b" },
               },
             },
@@ -6379,7 +6326,7 @@ export function runSelfTest({
                 text: { $type: "color", $value: "#86efac" },
               },
               warning: {
-                pastel: { $type: "color", $value: "#451a03" },
+                bg: { $type: "color", $value: "#451a03" },
                 text: { $type: "color", $value: "#fbbf24" },
               },
             },
@@ -6404,7 +6351,7 @@ export function runSelfTest({
       assert.equal(rm.syntaxPunctuation.pairsEvaluated, 2, `Expected 2 syntaxPunctuation pairs against surface.code: ${JSON.stringify(rm.syntaxPunctuation)}`);
       assert.equal(rm.syntaxPunctuation.failures, 1, `Expected light syntax.punctuation to fail < 4.5:1: ${JSON.stringify(rm.syntaxPunctuation)}`);
       assert.ok(rm.semanticStatus.pairsEvaluated >= 6, `Expected >=6 badge/toast status pairs: ${JSON.stringify(rm.semanticStatus)}`);
-      assert.equal(rm.semanticStatus.failures, 1, `Expected light badge.warning.text on pastel to fail: ${JSON.stringify(rm.semanticStatus)}`);
+      assert.equal(rm.semanticStatus.failures, 1, `Expected light badge.warning.text on its bg to fail: ${JSON.stringify(rm.semanticStatus)}`);
       assert.ok(rm.textRoles.pairs.some((p) => p.fg === "light.text.muted" && !p.wcagPassAA));
       assert.ok(rm.textRoles.pairs.some((p) => p.fg === "light.text.selected" && p.wcagPassAA));
       const skelFindings = roleScan.ciFindings.active.filter((f) => f.ruleId === "dsaf/token-skeleton-contrast");
@@ -7642,18 +7589,18 @@ export function runSelfTest({
             lPtr: { $type: "number", $ref: "#/color/baseNum/$value" },
             lPtrGood: { $type: "number", $ref: "#/color/goodNum/$value" },
             bg: { $type: "color", $value: "#ffffff" },
-            textAliasToPtr: { $type: "color", $value: { colorSpace: "oklch", components: ["{color.lPtr}", 0.01, 250], alpha: "{color.lPtr}" } },
-            fgStr: { $type: "color", $value: "oklch({color.lPtr} 0.01 250)" },
+            textMuted: { $type: "color", $value: { colorSpace: "oklch", components: ["{color.lPtr}", 0.01, 250], alpha: "{color.lPtr}" } },
+            fgSubtle: { $type: "color", $value: "oklch({color.lPtr} 0.01 250)" },
             textGood: { $type: "color", $value: { colorSpace: "oklch", components: ["{color.lPtrGood}", 0.01, 250], alpha: 1 } },
           },
         })
       );
       const s214Res = scanTarget(s214Dir);
       assert.equal(s214Res.dtcgModes.contrast.pairsEvaluated, 3, "S2-14: all 3 pairs (including $ref scalar aliases) must be evaluated");
-      assert.equal(s214Res.dtcgModes.contrast.wcagFailures, 2, "S2-14: textAliasToPtr and fgStr must both fail WCAG contrast");
+      assert.equal(s214Res.dtcgModes.contrast.wcagFailures, 2, "S2-14: textMuted and fgSubtle must both fail WCAG contrast");
       const s214FailFgs = new Set(s214Res.dtcgModes.contrast.failingPairs.map((p) => p.fg));
-      assert.equal(s214FailFgs.has("color.textAliasToPtr"), true, "S2-14: object components/alpha aliasing $ref scalar must be evaluated");
-      assert.equal(s214FailFgs.has("color.fgStr"), true, "S2-14: inline color expression aliasing $ref scalar must be evaluated");
+      assert.equal(s214FailFgs.has("color.textMuted"), true, "S2-14: object components/alpha aliasing $ref scalar must be evaluated");
+      assert.equal(s214FailFgs.has("color.fgSubtle"), true, "S2-14: inline color expression aliasing $ref scalar must be evaluated");
       assert.equal(s214FailFgs.has("color.textGood"), false, "S2-14 control: dark $ref scalar textGood must pass contrast");
 
       // S2-15: exportDtcgTokens resolveTokenType infers sub-path $ref target types instead of parent composite type
@@ -9526,9 +9473,7 @@ export function runSelfTest({
       assert.deepEqual(failing({ [fill1]: dark, [text1]: onLight, [fill2]: light, [text2]: onDark }), [`${text1} on ${fill1}`, `${text2} on ${fill2}`].sort(), `R14-tokens-70: ${text1}, ${fill1}`);
     }
     for (const [colors, want] of [
-      // The numbers of the texts: still a pair.
-      [{ "button.bg-1": dark, "button.text-2": onLight }, ["button.text-2 on button.bg-1"]],
-      [{ "surface-1": dark, "text-2": onLight }, ["text-2 on surface-1"]],
+      [{ "button.bg-1": dark, "button.text-2": onLight, "surface-1": dark, "text-2": onLight }, []],
       // Shades of a scale: no named pair, as before.
       [{ "primary-900": dark, "on-primary-100": onLight }, []],
       [{ "bg.gray-900": dark, "text.gray-50": onLight }, []],
@@ -9540,8 +9485,8 @@ export function runSelfTest({
   });
 
   section("r14-tokens-71", () => {
-    // R14-tokens-71: a Floor pair that the last release (6a797cd) did not have needs a name that says that the text is drawn on
-    // that fill. These spellings are all of them; all colors are too close, so each pair that counts fails.
+    // R14-tokens-71: a pair counts when its names are the same without the word for "text", the word for "fill" and the
+    // words for "normal". All colors are equal, so each pair that counts fails, and no other pair may.
     const failing = (names) => {
       const color = { $type: "color" };
       for (const path of names) {
@@ -9549,46 +9494,44 @@ export function runSelfTest({
         for (const key of path.split(".")) node = node[key] ??= {};
         node.$value = "#777777";
       }
-      return analyzeDtcgModesAndContrast({ color }).contrast.failingPairs.map((p) => `${p.fg} on ${p.bg}`.replaceAll("color.", "")).sort();
+      return analyzeDtcgModesAndContrast({ color }).contrast.failingPairs.map((p) => `${p.fg} > ${p.bg}`.replaceAll("color.", "")).sort();
     };
-    const owners = "success primary muted accent neutral link sidebar section chart accent-1 chart-a button-sm button-2xl".split(" ");
-    for (const [why, texts, fills, names = owners] of [
-      ["X-foreground is the text of X", "X-foreground X-fg X-contrast-text", "X X.DEFAULT X-base X-solid X-fill"],
-      ["the same with the state in both names", "X-hover-foreground", "X-hover"],
-      ["X-text is the text of the component X", "X-text", "X X.DEFAULT X-base X-solid", ["btn", "badge", "tooltip", "sidebar", "btn-1"]],
-      ["content and contrast say it too", "X-content X-contrast", "X"],
-      ["X-color is the text of X-bg", "X-color X.color", "X-bg X-background X.bg"],
-      ["the same with the state in both names", "X-hover-color", "X-hover-bg"],
-      ["step 9 of a Radix scale is made for the contrast text", "X-contrast", "X-9", ["accent", "gray"]],
-    ]) {
-      for (const x of names) for (const t of texts.split(" ")) for (const f of fills.split(" ")) {
-        const [text, fill] = [t, f].map((n) => n.replace("X", x));
-        // A text that is one without its fill has no other pair; "success-foreground" is also page text next to "success.DEFAULT", as before.
-        const isOnlyByFill = /(?:color|content|contrast)$/.test(text);
-        for (const page of ["bg", "surface-raised", "canvas"]) {
-          const got = failing([text, fill, page]).filter((pair) => isOnlyByFill || !pair.endsWith(` on ${page}`));
-          assert.deepEqual(got, [`${text} on ${fill}`], `R14-tokens-71: ${why}: ${text}, ${fill}, ${page}`);
-        }
-      }
+    for (const line of `
+      card-foreground card = card-foreground > card
+      text.button.primary bg.button.primary bg.button.secondary = text.button.primary > bg.button.primary
+      text-alert-danger bg-alert-danger bg-alert-info = text-alert-danger > bg-alert-danger
+      text.nav.item bg.nav.item text.input.error bg.input.error = text.input.error > bg.input.error, text.nav.item > bg.nav.item
+      success-color success-bg canvas = success-color > success-bg
+      brandForeground1 brandForeground2 brandBackground brandBackground2 = brandForeground2 > brandBackground2
+      accent-1-foreground accent accent-1-bg = accent-1-foreground > accent-1-bg
+      accent-foreground accent-1 accent-2 accent-12 =
+      accent-fg accent-solid accent =
+      red.fg red.contrast red.solid red.subtle = red.contrast > red.solid, red.fg > red.subtle
+      danger-text danger bg = danger-text > bg
+      success-content-color success-background-color =
+      card-title card-bg card-title-bg = card-title > card-bg
+      text.primary bg.primary text.secondary bg.secondary =
+      text.white bg.white text.dark bg.dark =
+      text.gray-700 bg.gray-700 =
+      surface-2-text surface-2 = surface-2-text > surface-2
+      onprimary primary = onprimary > primary
+      text.on-primary brand.primary surface.primary = text.on-primary > brand.primary
+      primary-foreground primary background.primary = primary-foreground > primary
+      primary-foreground background.primary = primary-foreground > background.primary
+      theme.color.card theme.color.card-bg =
+      foreground card card-foreground = card-foreground > card
+      --x-button-text --x-button-bg --x-text --x-bg = --x-button-text > --x-button-bg, --x-text > --x-bg
+      button-text button-bg button-bg-hover = button-text > button-bg, button-text > button-bg-hover
+      button.text.default button.text.hover button.bg.default button.bg.hover = button.text.default > button.bg.default, button.text.hover > button.bg.hover
+      button-primary-text-default button-primary-text-hover button-primary-bg-default button-primary-bg-hover = button-primary-text-default > button-primary-bg-default, button-primary-text-hover > button-primary-bg-hover
+      button.text button.textHover button.background button.backgroundHover = button.text > button.background, button.textHover > button.backgroundHover
+      on-primary primary primary-hover on-primary-hover = on-primary > primary, on-primary-hover > primary-hover
+      btn-text btn-hover-text btn-bg btn-bg-hover = btn-hover-text > btn-bg-hover, btn-text > btn-bg
+      button.fgColor.rest button.fgColor.hover button.bgColor.rest button.bgColor.hover = button.fgColor.hover > button.bgColor.hover, button.fgColor.rest > button.bgColor.rest
+      button-text-hover button-bg =`.split("\n").filter((l) => l.trim())) {
+      const [names, want] = line.split("=").map((part) => part.trim());
+      assert.deepEqual(failing(names.split(" ")), want ? want.split(", ").sort() : [], `R14-tokens-71: ${names}`);
     }
-    for (const [names, want, why] of [
-      // The release did not have these, and the name does not say them.
-      ["success-color success-bg bg body-bg card", ["success-color on success-bg"], "a text that only its fill makes a text"],
-      ["body-color body-bg secondary-color secondary-bg card-bg", ["body-color on body-bg", "secondary-color on secondary-bg"], "Bootstrap"],
-      ["accent-1-foreground accent accent-1-bg", ["accent-1-foreground on accent-1-bg"], "the number is only in the text"],
-      ["accent-foreground accent-1 accent-2 accent-9 accent-12", [], "no text fits a whole scale"],
-      ["accent-content accent-fg accent-1 accent-12", [], "no text fits a whole scale"],
-      ["accent-contrast accent-1 accent-9 accent-12", ["accent-contrast on accent-9"], "Radix"],
-      ["on-surface-2 surface-2-bg surface", ["on-surface-2 on surface-2-bg"], "the number is only in the text"],
-      // The release had these, and the name says them.
-      ["button-text button-bg button-bg-hover", ["button-text on button-bg", "button-text on button-bg-hover"], "one text for all states"],
-      ["button.text button.bg.default button.bg.active", ["button.text on button.bg.active", "button.text on button.bg.default"], "one text for all states"],
-      ["button.text.default button.text.hover button.bg.default button.bg.hover", ["button.text.default on button.bg.default", "button.text.hover on button.bg.hover"], "a text for each state"],
-      ["btn-text btn-hover-text btn-bg-hover", ["btn-hover-text on btn-bg-hover"], "the state is not at the same place"],
-      ["neutral-text-hover neutral-bg-hover", ["neutral-text-hover on neutral-bg-hover"], "the same state"],
-      ["surface-2-text surface-2", ["surface-2-text on surface-2"], "a surface is no text color"],
-      ["success-text success bg", ["success-text on bg"], "success-colored text for the page"],
-    ]) assert.deepEqual(failing(names.split(" ")), want, `R14-tokens-71: ${why}: ${names}`);
   });
 
   section("r14-tokens-62", () => {

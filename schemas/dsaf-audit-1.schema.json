@@ -1244,7 +1244,7 @@
             "type": "number"
           },
           "tokenFix": {
-            "description": "Present on dsaf/hardcoded-color and dsaf/named-color findings with an exact or near token match. safe is true when dsaf fix replaces the literal with replacement (near matches only with --allow-near); otherwise reason says why it is skipped.",
+            "description": "Present on dsaf/hardcoded-color and dsaf/named-color findings with an exact or near token match. safe is true when dsaf fix with --rule for this finding replaces the literal with replacement (near matches only with --allow-near); otherwise reason says why it is skipped.",
             "type": "object",
             "required": [
               "match",

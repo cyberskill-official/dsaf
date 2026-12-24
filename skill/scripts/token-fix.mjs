@@ -18,9 +18,9 @@
  *      CSS gradients, `color-mix()`, `light-dark()` and `drop-shadow()` (Sass/Less functions such as `darken()`,
  *      `rgba(#fff, .5)` or `color.adjust()` need a literal at compile time).
  * `audit-tokens.mjs` computes rules 1 to 4 where it computes the token match and stores the result on the finding as
- * `tokenFix`; `fix-floor.mjs` plans exactly the findings `isTokenFixPlannable` accepts and re-checks the position on
- * the file it is about to write, with the same functions. `findingFixPlannable` extends the same finding-level
- * contract to `dsaf/focus-outline-keyboard-only`, whose rule is fixable but whose CSS `:focus` findings are not.
+ * `tokenFix`; with `--rule` for the finding, `fix-floor.mjs` plans exactly the findings `isTokenFixPlannable` accepts and
+ * re-checks the position on the file it is about to write, with the same functions. `findingFixPlannable` says it for a
+ * plain `dsaf fix`, also for the rules of which only some findings are patched.
  * Zero external dependencies.
  */
 
@@ -30,9 +30,9 @@ import { dirname, extname, join, resolve } from "node:path";
 import { isDsafOutput } from "./config.mjs";
 import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
-import { extractRealStyleBlocks, hasSortedSpanAt, isCtrlParenAt, markupFileOptions, mergeSortedSpans, skipJsRegexInExpr, stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
+import { extractRealStyleBlocks, hasSortedSpanAt, isCtrlParenAt, markupFileOptions, mergeSortedSpans, skipJsRegexInExpr, splitTopLevelCommas, stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
 import { COLOR_PROPERTIES, NAMED_COLORS } from "./rules/named-color.mjs";
-import { splitTwColonSegmentsRaw, splitTwTokenParts } from "./dsaf-hook.mjs";
+import { extractSubjectSelector, isCssControlHoverWithoutDisabledGuard, splitTwColonSegmentsRaw, splitTwTokenParts, stripHoverGuard, stripNotPseudo } from "./dsaf-hook.mjs";
 
 export const TOKEN_FIX_RULES = new Set(["dsaf/hardcoded-color", "dsaf/named-color"]);
 export const TOKEN_FIX_NEAR_FLAG = "--allow-near";
@@ -45,7 +45,7 @@ const TRANSPARENT_AT_RULE_RE = /^@(?:media|supports|layer|container|scope|starti
 const STYLE_FILE_RE = /\.(?:css|scss|pcss|postcss)$/i;
 const MARKUP_FILE_RE = /\.(?:vue|svelte|html?)$/i;
 
-/** True when `dsaf fix` plans this finding (and the `check` hint counts it). One predicate for both. */
+/** True when `dsaf fix` with `--rule` for this finding replaces the color. */
 export function isTokenFixPlannable(finding, { allowNear = false } = {}) {
   const tf = finding?.tokenFix;
   return Boolean(
@@ -59,9 +59,11 @@ export function isTokenFixPlannable(finding, { allowNear = false } = {}) {
 }
 
 // Rules whose findings say, on their own, whether `dsaf fix` patches them (a rule-level `fixable` flag cannot):
-// the token rules through `tokenFix`, and `dsaf/focus-outline-keyboard-only` through the form its message reports.
+// `dsaf/focus-outline-keyboard-only` and `dsaf/no-hover-on-disabled` through the form their message reports. Token
+// findings are false: a plain `dsaf fix` lists them, and replaces only with `--rule`.
 export const FOCUS_KEYBOARD_ONLY_RULE = "dsaf/focus-outline-keyboard-only";
-export const FINDING_LEVEL_FIX_RULES = new Set([...TOKEN_FIX_RULES, FOCUS_KEYBOARD_ONLY_RULE]);
+export const HOVER_DISABLED_RULE = "dsaf/no-hover-on-disabled";
+export const FINDING_LEVEL_FIX_RULES = new Set([...TOKEN_FIX_RULES, FOCUS_KEYBOARD_ONLY_RULE, HOVER_DISABLED_RULE]);
 
 /**
  * True when `dsaf fix` patches this `dsaf/focus-outline-keyboard-only` finding: a Tailwind class or `@apply` token
@@ -80,13 +82,36 @@ export function isFocusKeyboardOnlyFixPlannable(finding) {
 }
 
 /**
+ * True when every flagged branch of the selector styles the hovered control itself. With `button:hover .tip`,
+ * `button:hover + .tip`, `button:hover::after` or `:has(button:hover)` a rule styles something else, such as the text that
+ * says why the control is disabled.
+ */
+export function stylesHoveredControl(selector) {
+  const hovers = (text) => (text.match(/(?<!\\):hover(?![\w-])/gi) || []).length;
+  return splitTopLevelCommas(stripHoverGuard(selector)).every((branch) => {
+    if (!isCssControlHoverWithoutDisabledGuard(branch, true)) return true;
+    const read = stripNotPseudo(branch);
+    let subject = extractSubjectSelector(read);
+    if (/::|(?<!\\):(?:before|after)(?![\w-])/i.test(subject) || !isCssControlHoverWithoutDisabledGuard(subject, true)) return false;
+    // `:is(:hover, :focus)` is read as its list; what else is in parentheses, such as `:has(…)`, can be another element.
+    subject = subject.replace(/:(?:is|where)\(((?:[^()\s>+~]|\s*,\s*)*)\)/gi, "$1");
+    for (let prev = ""; prev !== subject; ) subject = (prev = subject).replace(/\([^()]*\)/g, "");
+    return hovers(read) === hovers(subject);
+  });
+}
+
+/**
  * Finding-level fix predicate shared by the `dsaf check` hint and the `dsaf fix` planner: true or false for the rules
  * in FINDING_LEVEL_FIX_RULES, null for other rules (only their rule-level `fixable` flag decides).
  */
-export function findingFixPlannable(finding, { allowNear = false } = {}) {
+export function findingFixPlannable(finding) {
   const id = finding?.ruleId;
-  if (TOKEN_FIX_RULES.has(id)) return isTokenFixPlannable(finding, { allowNear });
+  if (TOKEN_FIX_RULES.has(id)) return false;
   if (id === FOCUS_KEYBOARD_ONLY_RULE) return isFocusKeyboardOnlyFixPlannable(finding);
+  if (id === HOVER_DISABLED_RULE) {
+    const selector = /^CSS `:hover` selector `([^]*)` lacks `/.exec(String(finding.message || ""))?.[1];
+    return selector !== undefined && stylesHoveredControl(selector); // Tailwind `hover:` classes are listed, never edited.
+  }
   return null;
 }
 
@@ -1276,7 +1301,7 @@ function projectRootOf(target) {
  * (`markdownSource`). Returns why it is not complete, or null: then nothing can be said about what the project does not
  * contain.
  */
-export function visitProjectTexts(target, visit) {
+function visitProjectTexts(target, visit) {
   const root = projectRootOf(target);
   const classify = defaultExclusions(root, { keepDirs: [".storybook", ".vitepress", ".vuepress"] });
   let count = 0;
@@ -1553,7 +1578,7 @@ export function buildTokenFixEdits(raw, filePath, findings, { allowNear = false 
       skipped.push({
         line: f.line,
         ruleId: f.ruleId,
-        reason: `token fix: near match (${tf.literal} -> ${tf.token}${tf.deltaE !== undefined ? `, deltaE=${tf.deltaE}` : ""}) changes the rendered color; pass ${TOKEN_FIX_NEAR_FLAG} to apply`,
+        reason: `token fix: near match (${tf.literal} -> ${tf.token}${tf.deltaE !== undefined ? `, deltaE=${tf.deltaE}` : ""}) changes the rendered color; pass --rule ${f.ruleId.slice(5)} ${TOKEN_FIX_NEAR_FLAG} to apply`,
       });
       continue;
     }

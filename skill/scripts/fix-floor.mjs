@@ -2,10 +2,10 @@
 /**
  * DSAF — Safe, Bounded Floor Auto-Remediator (`dsaf fix`).
  * Deterministically patches verified Floor/auto-remediable defects
- * (`dsaf/no-outline-none-naked`, `dsaf/no-autoplay-unmuted`, `dsaf/no-hover-on-disabled`, `dsaf/disabled-cursor`,
- * `dsaf/focus-outline-keyboard-only`, `dsaf/design-md-section-order`, `dsaf/a11y-no-autofocus`,
- * `dsaf/a11y-positive-tabindex`, `dsaf/a11y-html-has-lang` with `--lang`) and replaces hardcoded colors
- * with their token (`dsaf/hardcoded-color`, `dsaf/named-color`; safety rules in token-fix.mjs)
+ * (`dsaf/no-outline-none-naked`, `dsaf/no-hover-on-disabled`, `dsaf/disabled-cursor`,
+ * `dsaf/focus-outline-keyboard-only`, `dsaf/design-md-section-order`,
+ * `dsaf/a11y-positive-tabindex`, `dsaf/a11y-html-has-lang` with `--lang`) and, when `--rule` names it, replaces
+ * hardcoded colors with their token (`dsaf/hardcoded-color`, `dsaf/named-color`; safety rules in token-fix.mjs)
  * while respecting `.dsaf/rules.json` protectedFiles, config/profile locks, and dry-run previews.
  * Zero external dependencies.
  */
@@ -35,15 +35,12 @@ import {
   noticeUnknownConfigIds,
 } from "./ci-report.mjs";
 import {
-  cleanStyleBlockTextPreservingLines,
   cleanStyleBlockTextWithMapPreservingLines,
   extractRealStyleBlocks,
-  findBalancedDelimEndSimple,
   findStyleJsxSingleLineStringSpans,
   markupFileOptions,
   maskCssUrlsPreservingLines,
   maskRangePreservingLines,
-  normalizeJsCssQuoteEscapesPreservingOffsets,
   offsetToLine,
   scanMarkupContexts,
   splitTopLevelCommas,
@@ -51,13 +48,11 @@ import {
   stripCssCommentsInTemplatePreservingLines,
 } from "./lib/source-lexer.mjs";
 import {
-  collectTransientSurfaceTagStarts,
   createHoverDisabledCoverage,
   DATA_FOCUS_ATTR_GLOBAL_RE,
   DATA_FOCUS_ATTR_RE,
   analyzeTailwindOutline,
   analyzeTwHoverDisabledTokens,
-  buildA11yNodeTree,
   checkTarget,
   collectUiFiles,
   createCascadeLayerComparator,
@@ -65,11 +60,9 @@ import {
   decodeJsTwEscapesWithMap,
   discoverExternalDsCss,
   extractAtApplyStatements,
-  extractClassAttributes,
   extractCssRuleBlocks,
   extractSubjectSelector,
   extractTailwindClassSpans,
-  extractVideoTags,
   findAtApplyOutlineRemovals,
   findOutlineRemovals,
   getTwUtilityPart,
@@ -85,7 +78,6 @@ import {
   isSelfHoverTwSeg,
   isTwDisabledCursorToken,
   isTwKeyboardOnlyFocusToken,
-  isUnmutedAutoplayVideo,
   maskAtApplyDeclsPreservingLines,
   maskAtApplyQuotedStringsPreservingLines,
   maskCssQuotedStringsPreservingLines,
@@ -102,10 +94,9 @@ import {
   stripCssParens,
   stripFocusFromArbitrarySelector,
   stripNotPseudo,
-  stripQuotedAttrValues,
 } from "./dsaf-hook.mjs";
 import { parseCssColorToRgba, scanTarget } from "./audit-tokens.mjs";
-import { buildTokenFixEdits, visitProjectTexts, extractStyleOpenTagLang, findingFixPlannable, TOKEN_FIX_NEAR_FLAG, TOKEN_FIX_RULES } from "./token-fix.mjs";
+import { buildTokenFixEdits, extractStyleOpenTagLang, findingFixPlannable, stylesHoveredControl, TOKEN_FIX_NEAR_FLAG, TOKEN_FIX_RULES } from "./token-fix.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const FIX_VERSION = DSAF_VERSION;
@@ -123,15 +114,15 @@ function resolveLangOption(lang) {
 }
 
 const ALLOWED_FIXED_RULES = new Set([
-  "dsaf/no-transition-all", // Listed only, as no-100vw: see MANUAL_ADVICE.
+  "dsaf/no-transition-all", // Listed only, as the next three: see MANUAL_ADVICE.
   "dsaf/no-100vw",
-  "dsaf/no-outline-none-naked",
   "dsaf/no-autoplay-unmuted",
+  "dsaf/a11y-no-autofocus",
+  "dsaf/no-outline-none-naked",
   "dsaf/no-hover-on-disabled",
   "dsaf/disabled-cursor",
   "dsaf/focus-outline-keyboard-only",
   "dsaf/design-md-section-order",
-  "dsaf/a11y-no-autofocus",
   "dsaf/a11y-positive-tabindex",
   "dsaf/a11y-html-has-lang",
   "dsaf/hardcoded-color",
@@ -491,153 +482,6 @@ function splitTopLevelOps(text, opRe) {
   return { parts: [...parts, text.slice(start)], ops };
 }
 
-const CLASS_HELPER_RE = /^(?:cn|cx|clsx|classNames|classnames|twMerge|twJoin)\s*(?:<[^()]*>\s*)?(?=\()/;
-const classWords = (text) => text.split(/\s+/).filter(Boolean);
-
-/**
- * The classes that a class expression can give, as `{ fixed, switched }` (always there, or under a condition), or null
- * when a part of it is not written here: a prop, a variable, `cva()`. `isModule` tells an imported CSS module by name.
- */
-function classExprNames(expr, isModule) {
-  const e = expr.trim();
-  const read = (x) => classExprNames(x, isModule);
-  const merge = (list) => (list.includes(null) ? null : { fixed: list.flatMap((x) => x.fixed), switched: list.flatMap((x) => x.switched) });
-  const underCondition = (list) => {
-    const m = merge(list);
-    return m && { fixed: [], switched: [...m.fixed, ...m.switched] };
-  };
-  const fixed = (names) => ({ fixed: names, switched: [] });
-  const isWrappedIn = (open, close, at = 0) => e[at] === open && findBalancedDelimEndSimple(e, at, open, close) === e.length - 1;
-  const items = (text) => splitTopLevelOps(text, /,/y).parts.filter((x) => x.trim());
-  if (/^(?:|undefined|null|false|true)$/.test(e)) return fixed([]);
-  const words = (text) => classWords(text.includes("\\") ? decodeJsTwEscapesWithMap(text).text : text);
-  const literal = /^(["'])((?:\\[^]|(?!\1)[^\\])*)\1$/.exec(e);
-  if (literal) return fixed(words(literal[2]));
-  if (/^`(?:\\[^]|[^`\\])*`$/.test(e)) {
-    const parts = [];
-    let from = 1;
-    for (let at = e.indexOf("${"); at !== -1; at = e.indexOf("${", from)) {
-      const close = findBalancedDelimEndSimple(e, at + 1, "{", "}");
-      // `btn-${size}`: the name itself is put together.
-      if (close === -1 || /[^\s`]/.test(e[at - 1]) || /[^\s`]/.test(e[close + 1])) return null;
-      parts.push(fixed(words(e.slice(from, at))), read(e.slice(at + 2, close)));
-      from = close + 1;
-    }
-    return merge([...parts, fixed(words(e.slice(from, -1)))]);
-  }
-  if (isWrappedIn("(", ")")) return read(e.slice(1, -1));
-  if (isWrappedIn("[", "]")) return merge(items(e.slice(1, -1)).map(read));
-  if (isWrappedIn("{", "}")) {
-    return underCondition(
-      items(e.slice(1, -1)).map((entry) => {
-        const key = splitTopLevelOps(entry, /:/y).parts[0].trim();
-        if (/^\[[^]*\]$/.test(key)) return read(key.slice(1, -1));
-        return /^[\w$-]+$/.test(key) ? fixed([key]) : /^["']/.test(key) ? read(key) : null;
-      })
-    );
-  }
-  const helper = CLASS_HELPER_RE.exec(e);
-  if (helper && isWrappedIn("(", ")", helper[0].length)) return merge(items(e.slice(helper[0].length + 1, -1)).map(read));
-  const member = /^([\w$]+)(?:\.([\w$]+)|\[\s*["']([\w-]+)["']\s*\])$/.exec(e);
-  if (member) return isModule(member[1], member[2] || member[3]) ? fixed([member[2] || member[3]]) : null;
-  const ternary = splitTopLevelOps(e, /\?\?|\?\.|\?|:/y);
-  const q = ternary.ops.indexOf("?");
-  if (q !== -1) {
-    let depth = 1;
-    let c = q + 1;
-    for (; c < ternary.ops.length; c++) if (ternary.ops[c] === "?") depth++;
-      else if (ternary.ops[c] === ":" && --depth === 0) break;
-    const rebuild = (a, b) => ternary.parts.slice(a, b + 1).map((x, k) => x + (a + k < b ? ternary.ops[a + k] : "")).join("");
-    return c < ternary.ops.length ? underCondition([read(rebuild(q + 1, c)), read(rebuild(c + 1, ternary.parts.length - 1))]) : null;
-  }
-  const either = splitTopLevelOps(e, /\|\||\?\?/y).parts;
-  if (either.length > 1) return underCondition(either.map(read));
-  const and = splitTopLevelOps(e, /&&/y).parts;
-  if (and.length > 1) return underCondition([read(and.at(-1))]);
-  return null;
-}
-
-const NO_SCRIPT_EXT_RE = /\.(?:css|scss|sass|less|styl|pcss|postcss|json|ya?ml|txt|lock|svg|csv|map|snap|sh|toml)$/i;
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__|__mocks__|tests?|specs?|e2e|cypress)\/|\.(?:test|spec|stories|cy)\./i;
-const STYLE_WRITER_RE = /\bclassList\b|\.className\b|\.style\b|\.animate\(|\.css\(|\b(?:add|remove|toggle)Class\b/;
-
-/**
- * The classes of one element of the markup: `{ fixed, switched, open }`. `open` says why not all of them are known (an
- * expression that is not resolved, a component, a spread), or that a script may change them.
- */
-function elementClasses(node, isModule, scriptNames) {
-  const el = { fixed: new Set(), switched: new Set(), open: null };
-  const isOpen = (why) => (el.open ??= why);
-  const add = (names) => {
-    if (!names) return isOpen(`the class expression of <${node.rawTag}> is not fully known`);
-    for (const c of names.fixed) el.fixed.add(c);
-    for (const c of names.switched) el.switched.add(c);
-  };
-  if (!node.isNative) isOpen(`<${node.rawTag}> is a component, which may add classes`);
-  if (node.hasSpread) isOpen(`<${node.rawTag}> takes attributes from an expression`);
-  for (const a of node.attrs) {
-    const name = a.baseName;
-    if (/^(?:class|classname|class:list|ngclass)$/.test(name)) {
-      if (a.kind !== "string") add(classExprNames(a.expr, isModule));
-      // `@if(...)`: a Blade directive.
-      else if (a.isDynamic || /(?:^|\s)@\w+\s*\(/.test(a.expr)) add(null);
-      else {
-        // Svelte: class="card {open ? 'wide' : ''}"
-        const parts = node.hasBraces ? a.expr.split(/\{([^{}]*)\}/) : [a.expr];
-        const isGlued = parts.some((x, k) => k % 2 === 1 && (/\S$/.test(parts[k - 1]) || /^\S/.test(parts[k + 1])));
-        if (isGlued || (parts.length > 1 && /[{}]/.test(parts.filter((_, k) => k % 2 === 0).join("")))) add(null);
-        parts.forEach((x, k) => add(k % 2 ? classExprNames(x, isModule) : { fixed: classWords(x), switched: [] }));
-      }
-    } else if (/^class[:.]./.test(name)) el.switched.add(a.rawName.replace(/^\[?class[:.]|\]$/g, ""));
-    else if (name === "routerlinkactive") add(a.kind === "string" ? { fixed: [], switched: classWords(a.expr) } : null);
-    else if (/^(?:ng-class|ng-attr-class|css|sx|tw|xstyle|x-transition.*)$/.test(name)) isOpen("a class set at run time may style it too");
-    else if (/^(?:hx-)?on/.test(name) && STYLE_WRITER_RE.test(a.expr)) isOpen("a script changes the element");
-    else if (/^(?:ref|this|x-ref)$/.test(name) && scriptNames.size > 0) isOpen("a script may change the element");
-    else if (name === "id" && a.kind === "string" && (/^[\w-]+$/.test(a.expr) ? scriptNames.has(a.expr) : scriptNames.size > 0)) isOpen("a script may change the element");
-  }
-  return el;
-}
-
-/** The imported CSS modules of a file, as a test: `s.card` is a class when `s` is one and `.card` has a rule. */
-function cssModuleTest(text, styled) {
-  const idents = new Set(["$style", ...[...text.matchAll(/\bimport\s+(?:\*\s+as\s+)?([\w$]+)\s+from\s+["'][^"']+\.(?:css|scss|sass|less|pcss)["']/g)].map((m) => m[1])]);
-  return (ident, name) => idents.has(ident) && styled.has(name);
-}
-
-const elementsOf = (text, file) => {
-  const opts = markupFileOptions(file);
-  const { nodes } = buildA11yNodeTree({ nonStyleClean: text, markupCtx: scanMarkupContexts(text, opts), allowJsxForFile: !opts.isMarkupSfc, filePath: file, follow: false });
-  if (/\.svelte$/i.test(file)) for (const n of nodes) n.hasBraces = true;
-  return nodes;
-};
-
-/** Of the project: the classes that a CSS rule styles, and every name in the scripts that change classes or styles. */
-function readProjectClasses(externalCssBlocks, target) {
-  const styled = new Set();
-  const scripts = [];
-  const readRules = (blocks) => {
-    for (const b of blocks) {
-      for (const branch of splitTopLevelCommas((b.resolvedSelector || b.selector || "").replace(/@utility\s+/i, "."))) {
-        for (const m of stripNotPseudo(extractSubjectSelector(branch)).matchAll(/\.((?:[\w-]|\\.|[^\x00-\x7f])+)/g)) styled.add(m[1].replace(/\\(.)/g, "$1"));
-      }
-    }
-  };
-  readRules(externalCssBlocks);
-  visitProjectTexts(target, (full, raw, rel) => {
-    if (TEST_FILE_RE.test(rel)) return;
-    if (/\.(?:css|scss|pcss|postcss|less)$/i.test(full)) {
-      readRules(extractCssRuleBlocks(blankCdo(maskCommentPositions(raw, { filePath: full, allowJsx: false, isCssOnly: true }))));
-      return;
-    }
-    if (NO_SCRIPT_EXT_RE.test(rel) || !(/<style\b/i.test(raw) || STYLE_WRITER_RE.test(raw))) return;
-    const text = maskCommentPositions(raw, markupFileOptions(full));
-    for (const blk of extractRealStyleBlocks(text, null, markupFileOptions(full))) readRules(extractCssRuleBlocks(blankCdo(cleanStyleBlockTextWithMapPreservingLines(blk.text, blk.isJsxStyle).text)));
-    const script = /\.(?:html?|vue|svelte|astro)$/i.test(full) ? [...text.matchAll(/<script\b[^>]*>([^]*?)<\/script/gi)].map((m) => m[1]).join("\n") : text;
-    if (STYLE_WRITER_RE.test(script)) scripts.push(script);
-  });
-  return { styled, scriptNames: new Set([...scripts.join("\n").matchAll(/["'`#]([\w-]+)/g)].map((m) => m[1])) };
-}
-
 /**
  * True when the target defines `--focus` and every definition is an opaque color. An outline whose color is a shadow or
  * `210 50% 40%` is invalid and paints nothing, and the fallback of `var()` does not help, because the variable is set.
@@ -658,42 +502,19 @@ function isFocusVarColor(uiFiles, externalCssBlocks, maxFileBytes) {
   return values.length > 0 && values.every((v) => (parseCssColorToRgba(v, null)?.[3] ?? 0) === 1);
 }
 
-const TW_NON_STATE_VARIANT_RE = /^(?:(?:max-|min-)?(?:sm|md|lg|xl|2xl|3xl)|(?:min|max)-\[.*|@.*|supports-.*|print|portrait|landscape|rtl|ltr|motion-(?:safe|reduce)|contrast-(?:more|less))$/i;
-const TW_IGNORED_CORE_RE = /^(?:transition|duration|ease|delay|animate|cursor|pointer-events|select|will-change|underline|no-underline|outline-none|outline-hidden)(?:-|$)/;
-const TW_COLOR_PREFIX_PROPS = { bg: "background-color", text: "color", border: "border-color", decoration: "text-decoration-color", fill: "fill", stroke: "stroke" };
-// Values of those prefixes that are a size, a side, a style, an alignment or an image, not a color.
-const TW_NON_COLOR_VALUE_RE =
-  /^(?:\d.*|(?:x|y|t|r|b|l|s|e)(?:-.*)?|xs|sm|base|lg|\d?xl|left|center|right|justify|start|end|wrap|nowrap|balance|pretty|ellipsis|clip.*|solid|dashed|dotted|double|wavy|hidden|none|auto|cover|contain|fixed|local|scroll|top|bottom|(?:no-)?repeat.*|origin-.*|blend-.*|gradient-.*|linear-.*|radial.*|conic.*|spacing-.*|collapse|separate|from-font|opacity-.*)$/i;
-
-/** The CSS property a Tailwind utility changes; "" for those that draw nothing in a hover (`cursor-*`), null when not known. */
-function twCoreProp(core) {
-  const c = core.replace(/^!|!$/g, "").replace(/^-/, "");
-  if (TW_IGNORED_CORE_RE.test(c)) return "";
-  const arb = /^\[([a-z-]+):/.exec(c);
-  if (arb) return arb[1].startsWith("--") ? null : arb[1];
-  if (/^text-shadow(?:-|$)/.test(c)) return "text-shadow";
-  if (/^bg-(?:size|position)-/.test(c)) return null;
-  const colored = /^(bg|text|border|decoration|fill|stroke)-(.+)$/.exec(c);
-  if (colored) {
-    const isColor = /^[[(]/.test(colored[2]) ? /^[[(](?:color:|#|(?:rgb|hsl|hwb|lab|lch|oklab|oklch|color)a?\()/i.test(colored[2]) : !TW_NON_COLOR_VALUE_RE.test(colored[2]);
-    return isColor ? TW_COLOR_PREFIX_PROPS[colored[1]] : null;
-  }
-  if (/^opacity-/.test(c)) return "opacity";
-  if (/^(?:shadow|ring)(?:-|$)/.test(c)) return "box-shadow";
-  const moved = /^(translate|scale|rotate|skew)-/.exec(c);
-  if (moved) return moved[1] === "skew" ? "transform" : moved[1];
-  if (/^(?:blur|brightness|contrast|grayscale|hue-rotate|invert|saturate|sepia|drop-shadow)(?:-|$)/.test(c)) return "filter";
-  return /^backdrop-/.test(c) ? "backdrop-filter" : null;
-}
-
 // Whether `100%` can replace `100vw` depends on every ancestor of the box (a flex row, a track, an element that is
 // moved or takes its width from its content), and those can be in other files. What `transition: all` animates depends on
-// every rule, script and framework that changes the element. So these rules are listed, never edited.
+// every rule, script and framework that changes the element. Whether a video needs its sound, or a field the focus, is
+// what the page is for. So these rules are listed, never edited.
 const MANUAL_ADVICE = {
   "dsaf/no-transition-all":
     "dsaf fix does not edit transition: all, because the properties that change depend on scripts and other rules: name the properties that change: color, background-color, border-color, box-shadow, opacity, transform, and any other that a state of this element changes",
   "dsaf/no-100vw":
     "dsaf fix does not edit 100vw, because the right width depends on the ancestors of the box: use width: 100% (w-full) where the box fills its parent; keep a full-bleed box or a slide and set overflow-x: clip on the page",
+  "dsaf/no-autoplay-unmuted":
+    "dsaf fix does not mute a video, because its sound can be the point: add muted (and playsinline), or remove autoplay and let the user start it",
+  "dsaf/a11y-no-autofocus":
+    "dsaf fix does not remove autofocus, because the focus can be the point, as in a search dialog or a field that the user just opened: remove it where the focus moves when the page loads",
 };
 
 function isSimpleFocusSelector(rawSel) {
@@ -1993,46 +1814,14 @@ function splitSelectorBranchesWithOffsets(selStr) {
 // `:where()` in HOVER_GUARD adds no specificity, so `.btn:active`, `.btn.selected` and `.btn-danger:hover` win as they did before.
 const HOVER_GUARD_SUMMARY = `Guard CSS :hover selector with ${HOVER_GUARD}`;
 
-/** True when the guard belongs on the hovered element: it is the control, and the rule styles it or something inside it. */
-function isHoverOnControl(branch) {
-  const compounds = splitTopLevelOps(branch.trim(), /\s*[\s>+~]\s*/y).parts.filter(Boolean);
-  const isControl = (compound) => isCssControlHoverWithoutDisabledGuard(compound, true);
-  const hovered = compounds.filter((c) => /(?<!\\):hover(?![\w-])/i.test(stripNotPseudo(c)));
-  const subject = compounds.at(-1);
-  return hovered.every(isControl) && (hovered.includes(subject) || !isControl(`${subject}:hover`));
-}
-
-const DISABLEABLE_TAG_RE = /^(?:button|input|select|textarea|option|optgroup|fieldset)$/;
 /**
- * Why `enabled:` must not be added to the `hover:` classes of an element, or null. `:enabled` never matches a link, so
- * the element must be a control. The variant also raises the specificity, so no other state may set the same property.
+ * `enabled:` raises the specificity of a hover class, so it can override the pressed or focus style of a rule in another
+ * file or package, and it never matches a link. No proof in one file covers that, so these classes are listed, never edited.
  */
-function hoverGuardBlocker({ node, el }, hoverTokens, hasCssRules) {
-  if (el.open) return `${el.open}, so it is not known what enabled:hover: changes; guard the hover classes by hand`;
-  if (!DISABLEABLE_TAG_RE.test(node.tag)) return `<${node.rawTag}> cannot be disabled and enabled:hover: would turn its hover style off; remove the disabled: classes or guard by hand`;
-  if (hasCssRules) return "CSS rules style the element too, and enabled: raises the specificity of its hover classes; guard by hand";
-  const read = (tok) => {
-    const { core, coreStart, variantCount } = splitTwTokenParts(tok);
-    const variants = variantCount > 0 ? splitTwColonSegmentsRaw(tok.slice(0, Math.max(0, coreStart - 1))).map((v) => v.seg) : [];
-    return { tok, core, variants, prop: twCoreProp(core), word: /^-?\[?([a-z]+)/.exec(core)?.[1] };
-  };
-  // What a class sets is not always known (`p-8`, `size-8`); then it may be the same property under another name. So may
-  // a shorthand (`[background:blue]`), and `""` next to a written-out one.
-  const family = (x) => x.prop?.split("-")[0] ?? null;
-  const maySameProp = (a, b) => [a, b].some((x) => family(x) === null) || family(a) === family(b) || ([a, b].some((x) => x.prop === "") && [a, b].some((x) => x.core.startsWith("[")));
-  const isSameProp = (a, b) => maySameProp(a, b) && a.word === b.word;
-  const stateOf = (x) => x.variants.filter((v) => !/^hover$/i.test(v)).sort().join(":");
-  const hovers = hoverTokens.map(read);
-  for (const tok of [...el.fixed, ...el.switched]) {
-    if (hoverTokens.includes(tok)) continue;
-    const other = read(tok);
-    if (other.variants.every((v) => TW_NON_STATE_VARIANT_RE.test(v)) || other.variants.some((v) => isDisabledTwVariantSeg(v))) continue;
-    if (hovers.some((h) => maySameProp(h, other)) && !hovers.some((h) => isSameProp(h, other) && stateOf(h) === stateOf(other))) {
-      return `enabled: raises the specificity of the hover classes above ${tok}; guard by hand`;
-    }
-  }
-  return null;
-}
+const twHoverAdvice = (toks) => {
+  const list = [...new Set(toks)];
+  return `dsaf fix does not edit hover: classes, because enabled: can override the pressed and focus styles of other rules: write ${list.map((t) => t.replace(/hover(?=:)/i, "enabled:hover")).join(" ")} instead of ${list.join(" ")} on an element that can be disabled, and check these states`;
+};
 
 function guardHoverInCssBranch(br, escapeDoubleQuotes = false) {
   if (isCssDisabledSelector(br, false) || HOVER_DISABLED_GUARD_RE.test(br)) {
@@ -2115,31 +1904,6 @@ function guardHoverInCssBranch(br, escapeDoubleQuotes = false) {
     i++;
   }
   return { changed: offsets.length > 0, text: out, offsets };
-}
-
-function computeAttrRemovalSpan(raw, attrStart, attrEnd) {
-  let wsLeftStart = attrStart;
-  while (wsLeftStart > 0 && (raw[wsLeftStart - 1] === " " || raw[wsLeftStart - 1] === "\t")) {
-    wsLeftStart--;
-  }
-  const isLineStart = wsLeftStart === 0 || raw[wsLeftStart - 1] === "\n";
-  let wsRightEnd = attrEnd;
-  while (wsRightEnd < raw.length && (raw[wsRightEnd] === " " || raw[wsRightEnd] === "\t")) {
-    wsRightEnd++;
-  }
-  const nextCh = raw[wsRightEnd] || "";
-  if (isLineStart) {
-    if (wsLeftStart > 0 && (nextCh === "\r" || nextCh === "\n" || wsRightEnd === raw.length)) {
-      const lineBreakStart = raw[wsLeftStart - 2] === "\r" ? wsLeftStart - 2 : wsLeftStart - 1;
-      return [lineBreakStart, wsRightEnd];
-    }
-    return [attrStart, wsRightEnd];
-  }
-  // Of `type=text autofocus/>` and `a autofocus={true}b` the space stays: what follows must not become a part of what is before.
-  if (wsLeftStart < attrStart && /[\s>]/.test(raw[attrEnd] ?? " ")) {
-    return [wsLeftStart, attrEnd];
-  }
-  return [attrStart, wsRightEnd];
 }
 
 const memo = (make) => {
@@ -2274,7 +2038,7 @@ function keepsWords(raw, edits) {
   });
 }
 
-const ATTRIBUTE_FIX_RULES = new Set(["dsaf/no-autoplay-unmuted", "dsaf/a11y-no-autofocus", "dsaf/a11y-positive-tabindex", "dsaf/a11y-html-has-lang"]);
+const ATTRIBUTE_FIX_RULES = new Set(["dsaf/a11y-positive-tabindex", "dsaf/a11y-html-has-lang"]);
 /**
  * True when each tag of the planned text has the attributes that it had, with the edits made to that list: a covered
  * attribute is gone, an inserted one is there, a changed value is changed. `tagsOf` reads the tags of a text.
@@ -2381,7 +2145,11 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const tokenSkipped = [];
   if (tokenFindings.length > 0) {
     const tok = buildTokenFixEdits(raw, absFile, tokenFindings, { allowNear: Boolean(fixOpts.allowNear) });
-    for (const item of tok.edits) edits.push(item);
+    for (const item of tok.edits) {
+      // Which token a color means (a surface, a text on it) is not in its value, so only a user who names the rule gets the edit.
+      if (ruleFilter) edits.push(item);
+      else tokenSkipped.push({ line: item.line, ruleId: item.ruleId, reason: `token fix: a token matches this color (write ${item.replacement}, or pass --rule ${item.ruleId.slice(5)} to replace it)` });
+    }
     for (const item of tok.skipped) tokenSkipped.push(item);
     if (ruleFilter) {
       for (const f of tokenFindings) {
@@ -2425,7 +2193,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
 
   const allowsJsx = !isStyle && !/\.m?ts$/i.test(absFile) && (!markupOpts.isMarkupSfc || /<script\b[^>]*\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(raw));
   const outLines = lineSet("dsaf/no-outline-none-naked");
-  const videoLines = lineSet("dsaf/no-autoplay-unmuted");
   const hoverDisLines = lineSet("dsaf/no-hover-on-disabled");
   const disCurLines = lineSet("dsaf/disabled-cursor");
   // Only the finding forms `findingFixPlannable` accepts (Tailwind/`@apply` ring tokens), the same predicate the
@@ -2433,7 +2200,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const focKeyLines = new Set(
     wantedFindings.filter((f) => f.ruleId === "dsaf/focus-outline-keyboard-only" && findingFixPlannable(f) === true).map((f) => f.line)
   );
-  const autoFocusLines = lineSet("dsaf/a11y-no-autofocus");
   const posTabLines = lineSet("dsaf/a11y-positive-tabindex");
   const htmlLangLines = lineSet("dsaf/a11y-html-has-lang");
 
@@ -2688,7 +2454,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                 skipped.push({
                   line: firstBad.line,
                   ruleId: "dsaf/no-hover-on-disabled",
-                  reason: "a class with @apply can be used on a link, where enabled:hover: never applies; guard the hover classes by hand",
+                  reason: twHoverAdvice(hovRes.unguardedHoverIndexes.map((x) => allBlkTokenItems[x.tokenIndex].tok)),
                 });
               }
             }
@@ -2999,11 +2765,13 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const hdrLine = offsetToLine(cleanComments, selStartAbs);
         if (!hoverDisLines.has(hdrLine)) continue;
         const rawSelSlice = raw.slice(selStartAbs, selEndAbs);
-        if (splitTopLevelCommas(stripHoverGuard(effSel)).some((b) => isCssControlHoverWithoutDisabledGuard(b, true) && !isHoverOnControl(b))) {
+        // The guard also holds for the rules nested in this one (`&:hover { .tip { … } }`).
+        const inner = cssBlocks.filter((b) => b.bodyStart > blk.bodyStart && b.bodyEnd < blk.bodyEnd);
+        if (![blk, ...inner].every((b) => stylesHoveredControl(b.resolvedSelector || b.selector || ""))) {
           skipped.push({
             line: hdrLine,
             ruleId: "dsaf/no-hover-on-disabled",
-            reason: "the hovered element is not the control that the rule styles; add :not(:disabled) to the control by hand",
+            reason: "the rule styles something other than the hovered control, such as a tooltip that says why it is disabled; add :not(:disabled) to the control by hand where the effect must not show",
           });
           continue;
         }
@@ -3138,24 +2906,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         ? extractTailwindClassSpans(nonStyleClean, { ...markupOpts, includeAllCvaArgs: true })
         : [];
     if (hoverDisLines.size > 0) {
-      const seenHoverIns = new Set();
-      // The element whose class attribute holds a position.
-      const nodes = elementsOf(nonStyleClean, absFile);
-      const { styled, scriptNames } = fixOpts.projectClasses();
-      const isModule = cssModuleTest(nonStyleClean, styled);
-      const elementAt = (pos, tok) => {
-        let [lo, hi] = [0, nodes.length];
-        while (lo < hi) {
-          const mid = (lo + hi) >> 1;
-          if (nodes[mid].start < pos) lo = mid + 1;
-          else hi = mid;
-        }
-        while (--lo >= 0 && nodes[lo].end <= pos);
-        const node = nodes[lo];
-        const el = node && (node.classes ??= elementClasses(node, isModule, scriptNames));
-        if (el?.fixed.has(tok) || el?.switched.has(tok)) return { node, el };
-        return { node: null, el: { open: el?.open || "the class string is not written on an element (a constant, cva(), a prop)" } };
-      };
+      const seenHover = new Set();
       for (const span of tailwindSpans) {
         const decMap = decodeTwSpan(span.content, span.isJsString);
         const localToks = scanTwTokensWithOffsets(decMap.text);
@@ -3167,7 +2918,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const sibAn = sibToks.length > 0 ? analyzeTwHoverDisabledTokens(sibToks, localToks.map((x) => x.tok)) : { hasDisabled: false, hasHoverGuard: false };
         if (!(localAn.hasDisabled || sibAn.hasDisabled) || localAn.hasHoverGuard || sibAn.hasHoverGuard) continue;
 
-        const unguardedItems = [];
+        const unguarded = [];
         for (const [i, item] of localToks.entries()) {
           if (!localAn.changedIndexes.has(i)) continue;
           const parts = splitTwTokenParts(item.tok);
@@ -3175,42 +2926,15 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const varSegs = splitTwColonSegmentsRaw(item.tok.slice(0, Math.max(0, parts.coreStart - 1)));
           const hasDis = varSegs.some((s) => isDisabledTwVariantSeg(s.seg));
           const hasEn = varSegs.some((s) => isEnabledTwGuardSeg(s.seg));
-          const hoverSeg = varSegs.find((s) => isSelfHoverTwSeg(s.seg));
-          if (hoverSeg && !hasDis && !hasEn) {
-            unguardedItems.push({ item, hoverSeg });
-          }
+          if (!hasDis && !hasEn && varSegs.some((s) => isSelfHoverTwSeg(s.seg))) unguarded.push(item);
         }
-        if (unguardedItems.length === 0) continue;
-        const firstTokPos = span.contentStart + mapDecRange(decMap, unguardedItems[0].item.index, unguardedItems[0].item.end)[0];
+        if (unguarded.length === 0) continue;
+        const firstTokPos = span.contentStart + mapDecRange(decMap, unguarded[0].index, unguarded[0].end)[0];
         const firstLn = offsetToLine(nonStyleClean, firstTokPos);
         if (!hoverDisLines.has(firstLn)) continue;
-        const place = elementAt(firstTokPos, unguardedItems[0].item.tok);
-        const blocker = hoverGuardBlocker(place, unguardedItems.map((x) => x.item.tok), [...(place.el.fixed || []), ...(place.el.switched || [])].some((c) => styled.has(c)));
-        if (blocker) {
-          if (!seenHoverIns.has(firstTokPos)) skipped.push({ line: firstLn, ruleId: "dsaf/no-hover-on-disabled", reason: blocker });
-          seenHoverIns.add(firstTokPos);
-          continue;
-        }
-        unguardedItems.forEach(({ item, hoverSeg }, k) => {
-          const hRel = hoverSeg.seg.search(/hover/i);
-          if (hRel < 0) return;
-          const relIns = item.index + hoverSeg.start + hRel;
-          const [rawIns] = mapDecRange(decMap, relIns, relIns);
-          const absIns = span.contentStart + rawIns;
-          if (seenHoverIns.has(absIns)) return;
-          seenHoverIns.add(absIns);
-          const ln = offsetToLine(nonStyleClean, absIns);
-          edits.push({
-            start: absIns,
-            end: absIns,
-            replacement: "enabled:",
-            ruleId: "dsaf/no-hover-on-disabled",
-            line: ln,
-            coveredLines: k === 0 ? [firstLn] : [],
-            findingCount: k === 0 ? 1 : 0,
-            summary: `Guard Tailwind ${item.tok} with enabled:hover: when disabled: is present`,
-          });
-        });
+        if (seenHover.has(firstTokPos)) continue;
+        seenHover.add(firstTokPos);
+        skipped.push({ line: firstLn, ruleId: "dsaf/no-hover-on-disabled", reason: twHoverAdvice(unguarded.map((x) => x.tok)) });
       }
     }
 
@@ -3441,40 +3165,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       }
     }
 
-    if (videoLines.size > 0) {
-      const isJsxFile = ext === ".tsx" || ext === ".jsx" || ext === ".js" || ext === ".mdx" || ext === ".mjs";
-      const playsAttr = isJsxFile ? "playsInline" : "playsinline";
-      for (const vt of extractVideoTags(nonStyleClean, { ...markupOpts, caseSensitive: !/^\.html?$/i.test(ext) })) {
-        const ln = offsetToLine(nonStyleClean, vt.start);
-        if (!videoLines.has(ln)) continue;
-        if (isUnmutedAutoplayVideo(vt.attrs)) {
-          const cleanAttrs = stripQuotedAttrValues(vt.attrs);
-          if (/(?:^|\s)(?:(?:(?:v-bind|bind)?:)?muted\s*=\s*\{|(?:v-bind|bind)?:muted(?=\s|=|\/|$)|\{\s*muted\s*\})/i.test(cleanAttrs)) {
-            skipped.push({ line: ln, ruleId: "dsaf/no-autoplay-unmuted", reason: "reactive muted expression — update manually" });
-            continue;
-          }
-          const insertAt = vt.start + "<video".length;
-          const extra = /(?:^|\s)(?:(?:(?:v-bind|bind)?:)?playsinline(?=\s|=|\/|$)|\{\s*playsinline\s*\})/i.test(cleanAttrs)
-            ? " muted"
-            : ` muted ${playsAttr}`;
-          edits.push({
-            start: insertAt,
-            end: insertAt,
-            replacement: extra,
-            ruleId: "dsaf/no-autoplay-unmuted",
-            line: ln,
-            summary: extra === " muted" ? "Add muted to autoplaying <video>" : `Add muted ${playsAttr} to autoplaying <video>`,
-          });
-        }
-      }
-    }
-
-    if (autoFocusLines.size > 0 || posTabLines.size > 0 || htmlLangLines.size > 0) {
+    if (posTabLines.size > 0 || htmlLangLines.size > 0) {
       const isHtmlDocFile = /\.html?$/i.test(absFile);
       const a11yMarkupCtx = scanMarkupContexts(nonStyleClean, markupOpts);
       const openTagsSorted = [...(a11yMarkupCtx?.openTags || [])].sort((a, b) => a.start - b.start);
-      const transientTagStarts =
-        autoFocusLines.size > 0 ? collectTransientSurfaceTagStarts(nonStyleClean, a11yMarkupCtx, absFile, allowsJsx) : null;
       const rawScriptRanges = [];
       for (const ot of openTagsSorted) {
         if (ot.tag === "script" && !ot.selfClosing && !/\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(nonStyleClean.slice(ot.start, ot.end))) {
@@ -3488,38 +3182,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       for (const tagObj of openTagsSorted) {
         if (tagObj.tag === "" || inRawScript(tagObj.start)) continue;
         const parsed = parseA11yTagAttributes(nonStyleClean, tagObj, allowsJsx);
-
-        if (autoFocusLines.size > 0 && !transientTagStarts?.has(tagObj.start)) {
-          // Every copy, also on another line than the finding: with one of two left, the control still takes the focus.
-          let [removedEnd, isCounted] = [0, false];
-          const copies = parsed.attrs.filter((x) => x.baseName === "autofocus").map((attr) => ({ autoFocusAttr: attr, afLine: offsetToLine(nonStyleClean, attr.offset) }));
-          for (const { autoFocusAttr, afLine } of copies.some((c) => autoFocusLines.has(c.afLine)) ? copies : []) {
-            const isExplicitlyFalse =
-              (!markupOpts.isMarkupSfc && autoFocusAttr.kind === "string" && /^(?:false|0)$/i.test(String(autoFocusAttr.staticVal).trim())) ||
-              (autoFocusAttr.isStatic && (autoFocusAttr.staticVal === false || autoFocusAttr.staticVal === 0 || autoFocusAttr.staticVal === null || autoFocusAttr.staticVal === undefined));
-            if (isExplicitlyFalse) continue;
-            if (autoFocusAttr.isDynamic || /^(?:v-bind:|:|bind:)/.test(autoFocusAttr.lowerName)) {
-              skipped.push({
-                line: afLine,
-                ruleId: "dsaf/a11y-no-autofocus",
-                reason: `dynamic autofocus binding (${autoFocusAttr.rawName}) — review manually`,
-              });
-              continue;
-            }
-            const [delStart, delEnd] = computeAttrRemovalSpan(raw, autoFocusAttr.attrStart, autoFocusAttr.attrEnd);
-            edits.push({
-              start: Math.max(delStart, removedEnd),
-              end: delEnd,
-              replacement: "",
-              ruleId: "dsaf/a11y-no-autofocus",
-              line: afLine,
-              ...(isCounted || !autoFocusLines.has(afLine) ? { findingCount: 0 } : {}),
-              summary: `Remove ${autoFocusAttr.rawName} attribute`,
-            });
-            isCounted ||= autoFocusLines.has(afLine);
-            removedEnd = delEnd;
-          }
-        }
 
         if (posTabLines.size > 0) {
           // Every copy: HTML reads the first of two, JSX the last.
@@ -3795,8 +3457,8 @@ function printManualSkips(manualSkipped) {
   for (const m of other) console.log(`    - ${escCtl(m.file)}:L${m.line} [${escCtl(m.ruleId)}] ${escCtl(String(m.reason || ""))}`);
 }
 
-// Token-fix candidates that were not planned: counts by reason, then up to 20 entries (near matches first, since a
-// flag applies them). The full list is in --json `manualSkipped`.
+// Token-fix candidates that were not planned: counts by reason, then up to 20 entries (those that a
+// flag applies first). The full list is in --json `manualSkipped`.
 function printTokenFixSkips(manualSkipped) {
   const tok = (manualSkipped || []).filter((m) => String(m.reason || "").startsWith("token fix: "));
   if (tok.length === 0) return;
@@ -3812,7 +3474,7 @@ function printTokenFixSkips(manualSkipped) {
   }
   console.log(`  token fix skipped: ${tok.length}`);
   for (const [r, n] of [...byReason].sort((a, b) => b[1] - a[1])) console.log(`    ${n} x ${escCtl(r)}`);
-  const shown = [...tok].sort((a, b) => Number(!/near match/.test(a.reason)) - Number(!/near match/.test(b.reason))).slice(0, 20);
+  const shown = [...tok].sort((a, b) => Number(!/near match|a token matches/.test(a.reason)) - Number(!/near match|a token matches/.test(b.reason))).slice(0, 20);
   for (const m of shown) console.log(`    - ${escCtl(m.file)}:L${m.line} [${m.ruleId}] ${escCtl(m.reason.slice("token fix: ".length))}`);
   if (tok.length > shown.length) console.log(`    - ... ${tok.length - shown.length} more in --json manualSkipped`);
 }
@@ -4150,7 +3812,6 @@ export function planFloorFixes(target = ".", options = {}) {
   }
 
   const focusVarIsColor = memo(() => isFocusVarColor(uiFiles, externalCssBlocks, reqMaxFileBytes ?? 10_000_000));
-  const projectClasses = memo(() => readProjectClasses(externalCssBlocks, absTarget));
   const filePlans = [];
   const protectedSkipped = [];
   const manualSkipped = [];
@@ -4196,7 +3857,6 @@ export function planFloorFixes(target = ".", options = {}) {
       ruleSet: options.ruleSet,
       rtl: Boolean(options.rtl),
       focusVarIsColor,
-      projectClasses,
     });
     if (!plan) continue;
     if (plan.changed && lst.nlink > 1) {
@@ -4606,15 +4266,15 @@ async function runCli() {
         "  dsaf fix <target> [--dry-run] [--apply] [--backup] [--rule <id>] [--allow-near] [--lang <tag>] [--max-files <n>] [--max-file-size <bytes>] [--ignore-protected] [--ds-css <path>] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--config <dsaf.config.json>] [--json] [--help]",
         "  dsaf fix --self-test",
         "",
-        "Plans Floor fixes, every non-demoted finding of a fixable rule, and token replacements: a hardcoded color",
-        "(dsaf/hardcoded-color, dsaf/named-color) in a stylesheet or a .vue/.svelte/.html <style> block becomes",
-        "var(--token) when exactly one CSS custom property, defined at :root (or Tailwind @theme) to a static color,",
+        "Plans Floor fixes and every non-demoted finding of a fixable rule. A hardcoded color is listed with the token",
+        "to write; with --rule hardcoded-color (or named-color) it is replaced in a stylesheet or a .vue/.svelte/.html",
+        "<style> block, when exactly one CSS custom property, defined at :root (or Tailwind @theme) to a static color,",
         "has the same value, nothing else in the project may give it another one, and the literal is a plain property",
         "value (not a string, comment, url(), var() fallback, token or theme block, or Sass/Less function argument).",
         "Skipped candidates are listed with the reason.",
         "  --rule <id>     Plan only this rule (repeatable), e.g. --rule hardcoded-color. A named rule is planned even",
         "                  when the gate profile reports it at Reflex.",
-        `  ${TOKEN_FIX_NEAR_FLAG}    Also replace near color matches (the color changes slightly to the token's value).`,
+        `  ${TOKEN_FIX_NEAR_FLAG}    With --rule hardcoded-color, also replace near color matches (the color changes slightly to the token's value).`,
         "  --lang <tag>    The language of the pages (en, vi, pt-BR ...): <html> without a lang gets it. Without this",
         "                  option dsaf/a11y-html-has-lang is listed as manual.",
       ].join("\n")

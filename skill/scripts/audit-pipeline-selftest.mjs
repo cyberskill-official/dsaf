@@ -148,14 +148,10 @@ export function runSelfTest({
       assert.ok(longLine.endsWith("...") && longLine.length < 260 && !longLine.includes("second line"), `long message is cut to one line: ${longLine}`);
       const demoted = renderCheckSummary({ ...floorSummary, ciFindings: [{ ...fixable, tier: "reflex", demotedBy: "profile:wcag22-aa" }] });
       assert.doesNotMatch(demoted, /--dry-run/, "a fixable rule demoted by the profile is not planned by fix, so no fix hint");
-      // Token fix: a color finding counts only when its own tokenFix marker is plannable (token-fix.mjs predicate).
-      const colorF = { tier: "reflex", ruleId: "dsaf/hardcoded-color", file: "src/a.css", line: 2, message: "Hardcoded hex color `#1d4ed8` outside token definitions." };
-      const safeExact = { ...colorF, tokenFix: { match: "exact", literal: "#1d4ed8", token: "--brand", safe: true, replacement: "var(--brand)" } };
+      // A plain `dsaf fix` lists a color with the token to write and replaces it only with --rule, so the hint does not count it.
+      const safeExact = { tier: "reflex", ruleId: "dsaf/hardcoded-color", file: "src/a.css", line: 2, message: "Hardcoded hex color `#1d4ed8` outside token definitions.", tokenFix: { match: "exact", literal: "#1d4ed8", token: "--brand", safe: true, replacement: "var(--brand)" } };
       const hintFor = (fs) => renderCheckSummary({ ...floorSummary, ciGate: { floor: 0, reflex: fs.length }, ciFindings: fs });
-      assert.match(hintFor([safeExact]), /fix \S+ --dry-run.*\(1 reported finding has one\)/, "a safe exact token match is planned, so the hint is shown");
-      assert.doesNotMatch(hintFor([colorF]), /--dry-run/, "a color finding without a marker is not planned");
-      assert.doesNotMatch(hintFor([{ ...safeExact, tokenFix: { ...safeExact.tokenFix, match: "near" } }]), /--dry-run/, "near matches need --allow-near");
-      assert.doesNotMatch(hintFor([{ ...colorF, tokenFix: { match: "exact", safe: false, reason: "ambiguous" } }]), /--dry-run/, "a skipped token match is not counted");
+      assert.doesNotMatch(hintFor([safeExact]), /--dry-run/, "a color needs --rule");
       // focus-outline-keyboard-only: only the Tailwind/@apply ring forms fix-floor.mjs patches are counted.
       const focF = (message) => ({ tier: "reflex", ruleId: "dsaf/focus-outline-keyboard-only", file: "src/a.tsx", line: 1, message });
       const focCss = focF("CSS `:focus` sets visible focus styling on `.btn:focus` without a `:focus-visible` sibling.");
@@ -4375,7 +4371,7 @@ function selfTestBaselineReports(root, runAuditPipeline) {
 
   // R14-gate-74: two packages use the same names for tokens, and a run of the project takes them together. What was accepted
   // for one package is not lost by a run that does not see it, and goes away with the finding, its file or the package.
-  const sharedTokens = JSON.stringify({ color: { $type: "color", card: { $value: "#ffffff" }, "card-foreground": { $value: "{base.ink}" } } });
+  const sharedTokens = JSON.stringify({ color: { $type: "color", surface: { $value: "#ffffff" }, card: { $value: "#ffffff" }, "card-foreground": { $value: "{base.ink}" } } });
   const inkTokens = (value) => JSON.stringify({ base: { $type: "color", ink: { $value: value } } });
   const shared = project("shared-names", { "packages/a/x.tokens.json": sharedTokens, "packages/a/base.tokens.json": inkTokens("#000000"), "packages/b/x.tokens.json": sharedTokens, "packages/b/base.tokens.json": inkTokens("#cccccc") });
   const ofB = ["--scope", "packages/b"];
