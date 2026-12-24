@@ -13,7 +13,7 @@ export function budgetMs(ms, env = process.env) {
 
 // Windows counts processor time in steps of 15.6 ms, too coarse for these runs; the lowest wall time of five serves there.
 // Linux knows only the sum of user and system time exactly and splits it by clock ticks: `user` alone can read 0.
-const cpuMs = process.platform === "win32" ? () => performance.now() : () => { const { user, system } = process.cpuUsage(); return (user + system) / 1000; };
+export const cpuMs = process.platform === "win32" ? () => performance.now() : () => { const { user, system } = process.cpuUsage(); return (user + system) / 1000; };
 
 /**
  * Asserts how the work grows from input size `small` to `large`. `prepare(n, attempt)` builds an input and returns the

@@ -28,7 +28,7 @@ import { namedColorsInValue } from "./rules/named-color.mjs";
 import { colorLiteralIn } from "./rules/style-object-color.mjs";
 import { buildHostileGitFixtures } from "./ci-report-selftest.mjs";
 import { createSections } from "./sections-selftest.mjs";
-import { assertGrowth, budgetMs } from "./timing-budget-selftest.mjs";
+import { assertGrowth, budgetMs, cpuMs } from "./timing-budget-selftest.mjs";
 
 // These name the real directories of the clients: the tests write only below a home of their own.
 delete process.env.CLAUDE_CONFIG_DIR;
@@ -15219,9 +15219,9 @@ export function runSelfTest({
         "a.html": '<h1 {{#if a}}id="b"{{/if}}>a</h1><% if a %><nav>1</nav><% else %><nav>2</nav><% end %>{{ if .A }}<p th:if="${ a }">@RenderBody()</p>{{ end }}<?php if ($a) : ?><i></i><?php endif; ?>\n@if (a) { <b *ngIf="a; else b" (click)="c()">x</b> } @else { <u></u> }\n',
       };
       const scan = (source, file, at) => {
-        const started = performance.now();
+        const started = cpuMs();
         scanUiContent(source, file, { tier: "all" });
-        assert.ok(performance.now() - started < budgetMs(1000), `R14-markup-blanks ${file}: slow after ${JSON.stringify(at)}`);
+        assert.ok(cpuMs() - started < budgetMs(1000), `R14-markup-blanks ${file}: slow after ${JSON.stringify(at)}`);
       };
       scan(`<h1>Billing</h1>\n<!-- ${"The usage table is rendered by the server. ".repeat(8)}-->\n<UsageTable />\n`, "a.svelte", "a long comment");
       for (const [file, source] of Object.entries(files)) {
