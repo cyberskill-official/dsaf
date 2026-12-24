@@ -167,6 +167,7 @@ A `dsaf runtime` target that cannot be loaded (connection refused, DNS failure, 
 | A `.sass` file (unsupported type) next to a clean page | `0`, `partial` | `0`, heading `PARTIAL` (`1` with `--fail-on-unanalysed`) |
 | A file that ran past the per-file time limit | `3`, `incomplete`, `timeout (> 10000 ms)` | `3`, `status: "incomplete"` |
 | File lacking read permission | `3`, `incomplete`, `unreadable (EACCES)` | `3`, `status: "incomplete"` |
+| The same, for a changed file with `--changed-lines` | `2` (Git cannot compare it; no report) | `2` |
 | Floor finding alongside unreadable file | `1` | `1` |
 | `.jsx` with attribute expressions nested > 256 levels (`<a b={<a b={...}/>}/>`) | `3`, `too-deeply-nested (> 256 levels)` (other files still analyzed) | `3`, `status: "incomplete"` |
 | Unused `dsaf-ignore` comment | `0` | `0` |
