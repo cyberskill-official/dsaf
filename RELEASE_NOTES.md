@@ -229,6 +229,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf/no-outline-none-naked` no longer reports a class that removes the outline when the markup of the page or component shows that a winning rule such as `button:focus-visible` covers every element with that class. Elsewhere, write the tag in the reset (`button.btn { outline: none; }`) or give the class its own ring.
 - `dsaf/no-outline-none-naked` accepts a focus background from another SCSS or Less variable or function than at rest (`background: darken($a, 10%)`).
 - `dsaf/no-outline-none-naked` gives `@apply` the same result as the same utilities in a `class` attribute: a focus border color counts when the element has a border.
+- `dsaf fix` changes only the focus styles that `dsaf check` reports. In a minified file it could also change a `focus:ring-*` class of another rule on the same line.
+- `dsaf fix` lists a focus outline reset that is still a finding after the ring was added, because another focus rule for the element can take the ring away.
 
 ## v2026.12.15 (2026-12-19)
 
