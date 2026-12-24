@@ -238,6 +238,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf/no-outline-none-naked` accepts a focus style on a child, a sibling or a `::before`/`::after` of the focused element in styled-components and Emotion templates, `createGlobalStyle` and style objects, as it does in stylesheets.
 - `dsaf/no-outline-none-naked` accepts an outline behind `:not(:disabled)`, `:not([disabled])` or `:enabled`, and Tailwind `enabled:focus-visible:ring-2` and `not-disabled:focus-visible:ring-2`, as the focus style of the element: a disabled control cannot take the focus.
 - The focus rules read `[aria-pressed=true]`, `[aria-pressed='true']` and `[aria-pressed="true"]` as one selector.
+- `dsaf setup`, `dsaf mcp install`, `dsaf hook install`, `dsaf update` and `dsaf baseline` no longer rewrite a file that is not valid UTF-8, such as a config saved as Latin-1. They stop with exit code `2`, change nothing and name the file, so that you can save it as UTF-8 and run again. Before, each character outside ASCII in it, for example in a path, was replaced with `U+FFFD`, and the command ended with exit code `0`.
 
 ## v2026.12.15 (2026-12-19)
 
