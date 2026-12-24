@@ -19156,7 +19156,7 @@ const CODE_NAMES_RE =
  * `nd.templateGuards`: the text position decides, not the element tree, because a template may open a tag in one branch and
  * close it after the last one.
  */
-function markTemplateBranches(nodes, src, skipSpans, versioned) {
+function markTemplateBranches(nodes, src, skipSpans, versioned, allNodes = nodes) {
   if (!/\{%|\{\{[~-]?\s*(?:[#^]|(?:if|with|range)\b)|<[%?]|<#|\{\/(?:if|for|section|while)|(?<![\w.])@(?:if|for|switch|defer|while|unless|isset|auth|guest)/.test(src)) return;
   const isBlade = /(?<![\w.@])@end(?:if|for|while|unless|isset|empty|auth|guest|switch)/.test(src);
   const isSmarty = /\{\/(?:if|foreach|for|while|section)\}/.test(src);
@@ -19175,11 +19175,6 @@ function markTemplateBranches(nodes, src, skipSpans, versioned) {
       nodes[i].outerLoop = top.outerLoop;
     }
   };
-  const elementAt = (pos) => {
-    let el = nodes[i - 1];
-    while (el && !(pos >= el.end && pos < el.closeStart)) el = el.parent;
-    return el;
-  };
   for (let m = re.exec(src); m; m = re.exec(src)) {
     if (isOffsetInSortedSpans(m.index, skipSpans)) continue;
     placeUpTo(m.index);
@@ -19187,7 +19182,7 @@ function markTemplateBranches(nodes, src, skipSpans, versioned) {
     const top = stack[stack.length - 1];
     const open = (word, { pos = m.index, conds = [], names, isLoop = /^(?:for|foreach|forelse|while|section|list|each)$/.test(word), ...more } = {}) => {
       const loops = stack.at(-1)?.loops ?? null;
-      stack.push({ word, pos, outerLoop: stack.at(-1)?.outerLoop ?? (isLoop ? pos : undefined), at: `${pos} ${stack.length}`, arm: 0, conds, scopeOf: versioned(Math.max(m.index, pos), scopeIn(elementAt(m.index), loops)), loops: names === undefined ? loops : bindNames(names, loops), server: true, ...more });
+      stack.push({ word, pos, outerLoop: stack.at(-1)?.outerLoop ?? (isLoop ? pos : undefined), at: `${pos} ${stack.length}`, arm: 0, conds, scopeOf: versioned(Math.max(m.index, pos), scopeIn(elementAround(allNodes, m.index), loops)), loops: names === undefined ? loops : { ...bindNames(names, loops), id: `t${pos} ${stack.length}` }, server: true, ...more });
     };
     const close = (word) => {
       const k = stack.findLastIndex((f) => f.word === word && !f.brace);
@@ -21000,8 +20995,8 @@ function checkA11yNodes(a11yScan) {
         }
         const prev = headingBefore(nd);
         // A component around this heading adds one above it only when it gets a title (`<Card title="x"><h3>`).
-        const isBetween = (w) => (w.at >= prev.end && w.at < nd.start) || (prev.isTurnBefore && w.self?.outerLoop === nd.outerLoop);
-        const canHoldHeading = (w) => isBetween(w) && !(w.self && !prev.isTurnBefore && a11yNeverTogether(w.self, nd)) && !(w.self?.isCustomComponent && w.self.closeStart > nd.start && !a11yHasTitleProp(w.self));
+        const isBetween = (w) => (w.at >= prev.end && w.at < nd.start) || (prev.isTurnBefore && w.nd.outerLoop === nd.outerLoop);
+        const canHoldHeading = (w) => isBetween(w) && !(!prev.isTurnBefore && a11yNeverTogether(w.nd, nd)) && !(w.self?.isCustomComponent && w.self.closeStart > nd.start && !a11yHasTitleProp(w.self));
         if (prev && headingLevel - prev.level > 1 && !a11yScan.contentFromElsewhere().some(canHoldHeading)) {
           pushA11y(
             nd,
@@ -21133,10 +21128,10 @@ const a11yMayHaveText = (nd) => isFilled(nd, "part", "html", "text") || nd.byBas
 /**
  * The places where content that this file does not show comes into the page: a component, a slot, `{children}`, an include
  * of a server template, an element that the server or a library fills. A page-level rule reports what is
- * missing, so it has to leave these out. Sorted: { at, parent, self }, `parent` being the element around the place and
- * `self` the one that is filled.
+ * missing, so it has to leave these out. Sorted: { at, parent, self, nd }, `parent` being the element around the place,
+ * `self` the one that is filled, and `nd` that one or a stand-in for a place in the text, with the guards of its branches.
  */
-function a11yContentFromElsewhere({ nodes, local, src, isServerHtml, includeAt }) {
+function a11yContentFromElsewhere({ nodes, local, src, isServerHtml, includeAt, guardPlaces }) {
   const out = [];
   for (const nd of nodes) {
     if (nd.inRawScript || nd.inSvg) continue;
@@ -21144,7 +21139,7 @@ function a11yContentFromElsewhere({ nodes, local, src, isServerHtml, includeAt }
     const hasPlace = !A11Y_VOID_HTML_TAGS.has(nd.tag) || nd.attrs.some((a) => /^(?:data-)?th[:-]replace$/.test(a.lowerName));
     const isPlace = isServerHtml && hasPlace && !A11Y_LEAF_RE.test(nd.tag) && !A11Y_PHRASING_PARENT_RE.test(nd.tag) && !/^t(?:able|body|head|foot|r)$/.test(nd.tag) && isFilled(nd, "part");
     const isInclude = isServerHtml && (nd.rawTag.includes(":") || nd.tag === "partial") ? isGivenElement("part", nd.rawTag) : a11yIsOpaqueComponent(nd, local);
-    if (isPlace || isInclude || nd.tag === "slot") out.push({ at: nd.start, parent: nd.parent, self: nd });
+    if (isPlace || isInclude || nd.tag === "slot") out.push({ at: nd.start, parent: nd.parent, self: nd, nd });
   }
   const parts = [];
   let at = 0;
@@ -21162,7 +21157,14 @@ function a11yContentFromElsewhere({ nodes, local, src, isServerHtml, includeAt }
     if (end === -1) break;
     if (isGivenValue("part", collapseBlanks(text.slice(m.index + 1, Math.min(end, m.index + 2000))))) places.push(m.index);
   }
-  for (const at of places) out.push({ at, parent: elementAround(nodes, at) });
+  // A nested template of Lit with a heading, see projectLitHtmlTemplates.
+  if (!isServerHtml) for (const m of text.matchAll(/\{\{ \$nestedHtml \}\}/g)) places.push(m.index);
+  const found = places.sort((a, b) => a - b).map((at) => {
+    const parent = elementAround(nodes, at);
+    return { at, parent, nd: { start: at, end: at, closeStart: at, parent, outerLoop: parent?.outerLoop, attrs: [], byBase: new Map() } };
+  });
+  guardPlaces(found.map(({ nd }) => nd));
+  out.push(...found);
   return out.filter(({ parent }) => !a11yHasAncestorTag(parent, A11Y_PHRASING_PARENT_RE)).sort((a, b) => a.at - b.at);
 }
 /** The innermost element with this position in its content, or null. */
@@ -21407,6 +21409,7 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
     unclosed.closeStart = nonStyleClean.length;
     unclosed.closeEnd = nonStyleClean.length;
   }
+  let markBlocks = null;
   if (/\.svelte$/i.test(filePath || "") && nonStyleClean.includes("{")) {
     const openTagSpans = openTags.map((t) => [t.start, t.end]);
     const rawScriptSpans = nodes.filter((n) => n.isRawScriptTag).map((n) => [n.start, n.closeEnd]);
@@ -21433,46 +21436,49 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
       });
       blkRe.lastIndex = closeB + 1;
     }
-    const blockStack = [];
-    let ti = 0;
-    for (const nd of nodes) {
-      while (ti < blkTokens.length && blkTokens[ti].pos < nd.start) {
-        const tok = blkTokens[ti++];
-        if (tok.prefix === "#") {
-          const loops = blockStack.at(-1)?.loops ?? null;
-          const given = { each: tok.cond.split(/\sas\s/)[1], snippet: tok.cond.replace(/^[^(]*/, ""), await: tok.cond.split(/\sthen\s/)[1] || "" }[tok.kw];
-          blockStack.push({ type: tok.kw, at: tok.pos, arm: 0, conds: tok.kw === "if" ? [[tok.cond, true]] : [], scopeOf: scopeIn(null, loops), loops: given === undefined ? loops : bindNames(wordsOf(given), loops) });
-        } else if (tok.prefix === ":") {
-          const top = blockStack[blockStack.length - 1];
-          const isElseIf = tok.kw === "else if" && top?.type === "if";
-          if (isElseIf || (tok.kw === "else" && top) || (/^(?:then|catch)$/.test(tok.kw) && top?.type === "await")) {
-            blockStack[blockStack.length - 1] = {
-              ...top,
-              arm: top.arm + 1,
-              conds: top.type === "if" ? [...elseConds(top.conds), ...(isElseIf ? [[tok.cond, true]] : [])] : [],
-              loops: top.type === "await" ? bindNames(wordsOf(tok.cond), top.loops) : top.loops,
-              guard: null,
-            };
-          }
-        } else if (tok.prefix === "/") {
-          for (let k = blockStack.length - 1; k >= 0; k--) {
-            if (blockStack[k].type === tok.kw) {
-              blockStack.splice(k);
-              break;
+    markBlocks = (list) => {
+      const blockStack = [];
+      let ti = 0;
+      for (const nd of list) {
+        while (ti < blkTokens.length && blkTokens[ti].pos < nd.start) {
+          const tok = blkTokens[ti++];
+          if (tok.prefix === "#") {
+            const loops = blockStack.at(-1)?.loops ?? null;
+            const given = { each: tok.cond.split(/\sas\s/)[1], snippet: tok.cond.replace(/^[^(]*/, ""), await: tok.cond.split(/\sthen\s/)[1] || "" }[tok.kw];
+            blockStack.push({ type: tok.kw, at: tok.pos, arm: 0, conds: tok.kw === "if" ? [[tok.cond, true]] : [], scopeOf: scopeIn(null, loops), loops: given === undefined ? loops : { ...bindNames(wordsOf(given), loops), id: `s${tok.pos}` } });
+          } else if (tok.prefix === ":") {
+            const top = blockStack[blockStack.length - 1];
+            const isElseIf = tok.kw === "else if" && top?.type === "if";
+            if (isElseIf || (tok.kw === "else" && top) || (/^(?:then|catch)$/.test(tok.kw) && top?.type === "await")) {
+              blockStack[blockStack.length - 1] = {
+                ...top,
+                arm: top.arm + 1,
+                conds: top.type === "if" ? [...elseConds(top.conds), ...(isElseIf ? [[tok.cond, true]] : [])] : [],
+                loops: top.type === "await" ? bindNames(wordsOf(tok.cond), top.loops) : top.loops,
+                guard: null,
+              };
+            }
+          } else if (tok.prefix === "/") {
+            for (let k = blockStack.length - 1; k >= 0; k--) {
+              if (blockStack[k].type === tok.kw) {
+                blockStack.splice(k);
+                break;
+              }
             }
           }
         }
+        nd.blockLoops = blockStack.at(-1)?.loops;
+        if (nd.inRawScript || nd.tag === "") continue;
+        const parentBodyStart = nd.parent ? nd.parent.end : -1;
+        const directGuards = blockStack
+          .filter((f) => /^(?:if|await|each)$/.test(f.type) && f.at >= parentBodyStart)
+          .map((f) => (f.guard ??= { pos: f.at, at: f.at, arm: f.arm, conds: f.conds, scopeOf: f.scopeOf }))
+          .reverse();
+        if (directGuards.length > 0) nd.branchGuards = directGuards;
+        nd.outerLoop = blockStack.find((f) => f.type === "each")?.at;
       }
-      nd.blockLoops = blockStack.at(-1)?.loops;
-      if (nd.inRawScript || nd.tag === "") continue;
-      const parentBodyStart = nd.parent ? nd.parent.end : -1;
-      const directGuards = blockStack
-        .filter((f) => /^(?:if|await|each)$/.test(f.type) && f.at >= parentBodyStart)
-        .map((f) => (f.guard ??= { pos: f.at, at: f.at, arm: f.arm, conds: f.conds, scopeOf: f.scopeOf }))
-        .reverse();
-      if (directGuards.length > 0) nd.branchGuards = directGuards;
-      nd.outerLoop = blockStack.find((f) => f.type === "each")?.at;
-    }
+    };
+    markBlocks(nodes);
   }
   const lists = siblingLists(nodes);
   for (const nd of nodes) {
@@ -21482,6 +21488,8 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
     nd.outerLoop ??= (nd.host || nd.parent)?.outerLoop ?? (nd.attrs.some((a) => A11Y_LOOP_ATTR_RE.test(a.lowerName)) || /^[\w-]+:(?:foreach|fortokens|iterat(?:or|e)|repeat|loop)$/i.test(nd.tag) ? nd.start : undefined);
   }
   const setGuard = (nd, guard) => (nd.branchGuard = guard && { ...guard, scopeOf: scopeIn(nd, nd.templateLoops) });
+  // A place in the text, such as `{% include "a" %}`, stands in the branches of its position, like an element there.
+  let guardPlaces = (places) => markBlocks?.(places);
   let noCodeSpans = []; // tags without the code of their attributes, strings and text
   let setInLoop = null; // `let first = true` before a `.map()`, Svelte's `{@const a = item.b}`
   const isSetInLoop = (name) => (setInLoop ??= new Set([...nonStyleClean.matchAll(hasScopes ? /\b(?:let|var)\s+([\w$]+)/g : /\{@const\s+([\w$]+)/g)].map((m) => m[1]))).has(name);
@@ -21506,6 +21514,7 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
     const versioned = (pos, scopeOf) => (changes.size === 0 ? scopeOf : (name) => `${scopeOf?.(name) ?? ""}${changes.has(name) ? `#${lowerBound(changes.get(name), pos)}` : ""}`);
     const setServerGuard = (nd, guard) => (setGuard(nd, guard).scopeOf = versioned(nd.start, nd.branchGuard.scopeOf));
     markTemplateBranches(nodes, nonStyleClean, skipSpans, versioned);
+    guardPlaces = (places) => markTemplateBranches(places, nonStyleClean, skipSpans, versioned, nodes);
     // Angular's `*ngIf="a; else b"`: the element is one arm, `<ng-template #b>` the other.
     const elseOf = new Map();
     for (const nd of nodes) {
@@ -21541,7 +21550,7 @@ export function buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, f
       if (guard) setGuard(nd, guard);
     }
   }
-  return { openTags, nodes, local, isSameName, noCodeSpans, headingCandidateCount, isHtmlDocFile, isMarkupSfc, braceExprs, mustacheExprs, jsStringSpans, attrValSpans, refResolver };
+  return { openTags, nodes, local, guardPlaces, isSameName, noCodeSpans, headingCandidateCount, isHtmlDocFile, isMarkupSfc, braceExprs, mustacheExprs, jsStringSpans, attrValSpans, refResolver };
 }
 
 /** `${a}`, `*{a}` and `#{a}` of Thymeleaf and JSTL as `(a)`. */
@@ -21662,6 +21671,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     local,
     noCodeSpans,
     isSameName,
+    guardPlaces,
   } = buildA11yNodeTree({ nonStyleClean, markupCtx, allowJsxForFile, filePath, fileDir, follow });
   // Open Graph image templates are rasterised, never rendered as DOM (ci-report.mjs OG_TEMPLATE_FILE_RE).
   if (isOgTemplateFile(filePath || "")) {
@@ -21856,12 +21866,12 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
     }
   };
   // The first rendered descendant that gives a name (itself, or through descendants already known to), or null.
-  const findAccessibleChildName = (nd, walked) => {
+  const findAccessibleChildName = (nd, walked, control = null) => { // `control`: the one that a label is asked for, its own name does not count
     const stack = [];
     for (let i = nd.children.length - 1; i >= 0; i--) stack.push(nd.children[i]);
     while (stack.length > 0) {
       const ch = stack.pop();
-      if (isAttrAriaTrue(ch.byBase.get("aria-hidden")) || ch.notRendered) continue;
+      if (ch === control || isAttrAriaTrue(ch.byBase.get("aria-hidden")) || ch.notRendered) continue;
       if (ch.hasSpread) return ch;
       // A component (`<FormattedMessage id="..." />`, `<Trans>`, a Vue or Svelte component) or a slot can render the
       // text, so the name cannot be judged from this file; an icon component (`<GithubIcon />`, `<Icon name="x" />`)
@@ -21891,7 +21901,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
         const hasTitleChild = ch.children.some((g) => g.isNative && g.tag === "title" && hasNonEmptyTextOrExpr(g));
         if (hasTitleChild) return ch;
       }
-      const sub = childNameMemo.get(ch);
+      const sub = control ? undefined : childNameMemo.get(ch);
       if (sub === true) return ch;
       if (sub === false) continue;
       walked.push(ch);
@@ -21995,12 +22005,13 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   };
   const readSilentLabel = (label) => {
     if ((isHtmlDocFile && !docNames && !/\.component\.html$/i.test(filePath)) || (label.closeEnd <= label.end && (isHtmlDocFile || !label.isVoid))) return false;
-    let controls = 0;
+    let control = null;
     const stack = [label];
     while (stack.length > 0) {
       const el = stack.pop();
       if (el !== label && el.isNative && /^(?:input|select|textarea)$/.test(el.tag)) {
-        if (++controls > 1) return false;
+        if (control) return false;
+        control = el;
         continue;
       }
       if (!el.isNative || el.hasSpread) return false;
@@ -22008,7 +22019,9 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
         if (el === label) return false;
         continue;
       }
-      if (el.tag === "svg" || (el.tag === "img" && getStaticStringAttr(el.byBase.get("alt"))?.trim() === "")) continue; // a `<title>` and `aria-label`: hasAccessibleChildName
+      // Their attributes, and components in them: findAccessibleChildName. `<svg><text>XL</text></svg>` is a text.
+      if (el.tag === "svg" && hasNonEmptyTextOrExpr(el)) return false;
+      if (el.tag === "svg" || (el.tag === "img" && getStaticStringAttr(el.byBase.get("alt"))?.trim() === "")) continue;
       if (docNames?.scripted(el) || !el.attrs.every((a) => /^(?:class(?:name)?|style|key|for|htmlfor|id|on[a-z]+)$/.test(a.baseName))) return false;
       let at = el.end;
       let own = "";
@@ -22019,7 +22032,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
       if (checkStrippedTextOrExpr(withoutControls(own + nonStyleClean.slice(at, Math.max(at, el.closeStart))))) return false;
       stack.push(...el.children);
     }
-    return !hasAccessibleChildName(label);
+    return !findAccessibleChildName(label, [], control);
   };
   // Every `<label for>` of the file: the elements that name an id, and the expressions of the ones that are not static.
   const labelForStaticIds = new Map();
@@ -22091,7 +22104,7 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   const navNodes = [];
   let elsewhere = null;
   // In an Angular template `{{ }}` is text and `@if` a condition, so only its components count.
-  const contentFromElsewhere = () => (elsewhere ||= a11yContentFromElsewhere({ nodes, local, src: nonStyleClean, isServerHtml, includeAt }));
+  const contentFromElsewhere = () => (elsewhere ||= a11yContentFromElsewhere({ nodes, local, src: nonStyleClean, isServerHtml, includeAt, guardPlaces }));
   // Vue attribute fallthrough: a component passes the attributes written on it on to its root, unless it sets
   // `inheritAttrs: false`. A page has no caller that writes attributes on it.
   const vueFallthroughRoots = mustacheExprs && !/(?:^|[\\/])(?:App\.vue$|(?:pages|views|layouts)[\\/])/.test(filePath || "") && !/\binheritAttrs\s*:\s*false\b/.test(nonStyleClean) ? vueRootElements(nodes) : [];
@@ -22186,6 +22199,8 @@ function scanStaticA11yFindings({ nonStyleClean, markupCtx, allowJsxForFile, fil
   return Boolean((refResolver && refResolver.followed) || componentResolver.followed);
 }
 
+// A heading, a slot, a component that is no icon, or a value that is one of these.
+const LIT_MAY_HOLD_HEADING_RE = /<(?:h[1-6]\b|slot\b|(?![\w.-]*icon\b)[a-z][\w.]*-)|\brole=["']?heading\b|\$\{\s*(?:this\.)?(?:children|slots?|render\w*)\b/i;
 // B7: Lit `html\`...\`` templates are markup. Returns one projection per template (nested ones included) in the Vue
 // binding dialect the markup scanner already understands, padded with leading newlines so line numbers match the source:
 // `attr=${x}`, `?attr=${x}`, `.prop=${x}` -> `:attr="x"`; `@evt=${fn}` -> `@evt="fn"`; `attr="a ${x}"` -> `:attr="\`a ${x}\`"`;
@@ -22275,6 +22290,7 @@ export function projectLitHtmlTemplates(src, maps = null) {
   // nested templates replaced by `0` (those are projected on their own).
   const walkExpr = (from, litDepth) => {
     const expr = { text: "", at: [] };
+    let hasHeading = false; // in a nested template
     if (litDepth >= MAX_LIT_DEPTH) {
       const endPos = skipDeepBalanced(from, 0);
       put(expr, `0${nl(s.slice(from, endPos))}`, from);
@@ -22290,12 +22306,13 @@ export function projectLitHtmlTemplates(src, maps = null) {
         i = j;
       } else if (c === "`") {
         const end = walkTemplate(i + 1, isHtmlTagAt(i), litDepth + 1);
+        hasHeading ||= isHtmlTagAt(i) && LIT_MAY_HOLD_HEADING_RE.test(s.slice(i, end));
         if (expr.text.endsWith("html")) cut(expr, expr.text.length - 4);
         put(expr, `0${nl(s.slice(i, end))}`, i);
         i = end - 1;
       } else {
         if (c === "{") depth++;
-        else if (c === "}" && depth-- === 0) return { end: i, expr };
+        else if (c === "}" && depth-- === 0) return { end: i, expr, hasHeading };
         add(expr, c, i);
       }
     }
@@ -22346,7 +22363,7 @@ export function projectLitHtmlTemplates(src, maps = null) {
           } else put(proj, ` v-bind="0"${nl(exprText)} `, i);
         } else {
           // The name of a slot is kept (`${this.renderHead()}`), any other value is one that can hold elements or a text.
-          put(proj, `${rawTextTag !== "" ? " " : isGivenValue("part", exprText) ? "{{ children }}" : "{{ 0 }}"}${nl(exprText)}`, i);
+          put(proj, `${rawTextTag !== "" ? " " : isGivenValue("part", exprText) ? "{{ children }}" : ex.hasHeading ? "{{ $nestedHtml }}" : "{{ 0 }}"}${nl(exprText)}`, i);
         }
         i = ex.end;
         continue;

@@ -1,36 +1,41 @@
 /**
  * An oracle for branches: a small random template is written out as every page that it can render, and the scan has to agree with
- * the pages about skipped heading levels, equal ids and `<nav>` elements with one name.
+ * the pages about skipped heading levels, equal ids and `<nav>` elements with one name. A part from elsewhere can bring a heading.
  */
 const HEAD = (level, n) => ({ kind: "h", level, n });
 const LANGS = {
   "a.html": { // Jinja
     wrap: (s) => `<!DOCTYPE html>\n<html lang="en"><head><title>T</title></head><body><main>\n${s}\n</main></body></html>\n`,
     cond: (c) => (c.is ? c.name : `not ${c.name}`),
+    part: '{% include "a.html" %}',
     if: (arms) => arms.map(([c, body], i) => `${c ? `{% ${i ? "elif" : "if"} ${c} %}` : "{% else %}"}\n${body}`).join("") + "{% endif %}\n",
     loop: (item, list, body) => `{% for ${item} in ${list} %}\n${body}{% endfor %}\n`,
   },
   "a.component.html": {
     wrap: (s) => `${s}\n`,
     cond: (c) => (c.is ? c.name : `!${c.name}`),
+    part: "<app-part></app-part>",
     if: (arms) => arms.map(([c, body], i) => `${i ? "} " : ""}${c ? `@${i ? "else if" : "if"} (${c}) {` : "@else {"}\n${body}`).join("") + "}\n",
     loop: (item, list, body) => `@for (${item} of ${list}; track ${item}) {\n${body}}\n`,
   },
   "a.svelte": {
     wrap: (s) => `<main>\n${s}\n</main>\n`,
     cond: (c) => (c.is ? c.name : `!${c.name}`),
+    part: "{@render children()}",
     if: (arms) => arms.map(([c, body], i) => `${c ? `{${i ? ":else if" : "#if"} ${c}}` : "{:else}"}\n${body}`).join("") + "{/if}\n",
     loop: (item, list, body) => `{#each ${list} as ${item}}\n${body}{/each}\n`,
   },
   "a.vue": {
     wrap: (s) => `<template><main>\n${s}\n</main></template>\n`,
     cond: (c) => (c.is ? c.name : `!${c.name}`),
+    part: "<slot></slot>",
     if: (arms) => arms.map(([c, body], i) => `<div ${c ? `${i ? "v-else-if" : "v-if"}="${c}"` : "v-else"}>\n${body}</div>\n`).join(""),
     loop: (item, list, body) => `<div v-for="${item} in ${list}">\n${body}</div>\n`,
   },
   "a.tsx": {
     wrap: (s, early) => `export function A({ a, b, l }) {\n${early ? `if (${early[0]}) return <main>\n${early[1]}</main>;\n` : ""}return <main>\n${s}\n</main>;\n}\n`,
     cond: (c) => (c.is ? c.name : `!${c.name}`),
+    part: "{children}",
     if: (arms) => {
       const text = ([c, body], rest) => (rest.length ? `${c} ? <div>\n${body}</div> : ${text(rest[0], rest.slice(1))}` : c ? `${c} && <div>\n${body}</div>` : `<div>\n${body}</div>`);
       return `{${arms.length === 1 ? `${arms[0][0]} && <div>\n${arms[0][1]}</div>` : text(arms[0], arms.slice(1)).replace(/ : (\S+) && (<div>[\s\S]*)$/, " : $1 ? $2 : null")}}\n`;
@@ -67,13 +72,14 @@ export function oracleCases(count, seed = 7) {
         return { kind: "if", arms };
       }
       if (depth < 2 && r < 0.5 && !item) return { kind: "loop", item: "i", body: make(depth + 1, "i", asked) };
+      if (r < 0.57) return { kind: "part", n: n++ };
       if (r < 0.85) return { kind: "h", level: pick([1, 2, 2, 3, 3, 4]), n: n++ };
       return r < 0.93 ? { kind: "id", id: pick(["x", "y"]), n: n++ } : { kind: "nav", n: n++ };
     });
     const first = file === "a.tsx" && rnd() < 0.3 ? { name: "a", is: rnd() < 0.5 } : null;
     const early = first && { cond: first, body: [HEAD(1, n++), ...make(1, null, ["a"])] };
     const tree = [HEAD(1, n++), ...make(0, null, first ? ["a"] : [])];
-    const leaf = (x) => (x.kind === "h" ? `<h${x.level}>t${x.n}</h${x.level}>\n` : x.kind === "id" ? `<p id="${x.id}">t${x.n}</p>\n` : `<nav>t${x.n}</nav>\n`);
+    const leaf = (x) => (x.kind === "h" ? `<h${x.level}>t${x.n}</h${x.level}>\n` : x.kind === "id" ? `<p id="${x.id}">t${x.n}</p>\n` : x.kind === "part" ? `${lang.part}\n` : `<nav>t${x.n}</nav>\n`);
     const write = (list) => list.map((x) => (x.kind === "if" ? lang.if(x.arms.map((arm) => [arm.cond && lang.cond(arm.cond), write(arm.body)])) : x.kind === "loop" ? lang.loop(x.item, "l", write(x.body)) : leaf(x))).join("");
     const source = lang.wrap(write(tree), early && [lang.cond(early.cond), write(early.body)]);
     // Every page: `a` and `b` have one value in a page, `i.a` one in each of two turns of the loop.
@@ -98,11 +104,11 @@ export function truthOf({ pages }) {
   const must = { id: new Set(), nav: new Set() };
   const [shown, fine] = [new Set(), new Set()];
   for (const page of pages) {
-    const heads = page.filter((x) => x.kind === "h");
-    heads.forEach((x, i) => (i > 0 && x.level - heads[i - 1].level > 1 ? can.h : fine).add(x.n));
+    const heads = page.filter((x) => x.kind === "h" || x.kind === "part");
+    heads.forEach((x, i) => (i > 0 && x.kind === heads[i - 1].kind && x.level - heads[i - 1].level > 1 ? can.h : fine).add(x.n));
     // Two that are written must be reported. One that a loop repeats is wrong too, but the scan need not say so.
     page.forEach((x, i) => {
-      if (x.kind === "h") return;
+      if (x.kind === "h" || x.kind === "part") return;
       if (page.some((y) => y.kind === x.kind && y.id === x.id && y.n < x.n)) must[x.kind].add(x.n);
       if (page.indexOf(x) < i) can[x.kind].add(x.n);
     });

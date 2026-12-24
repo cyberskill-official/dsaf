@@ -11,6 +11,7 @@
  * Part 7: the clean side of a11y-still-reported.mjs, and defects that 6a797cd did not report.
  * Part 8: every form that the rules take as given; a11y-boundary.mjs: random forms next to them, which are defects.
  * Part 9: a control in a label without text, clicks that a container reads, headings in branches and loops.
+ * Part 10: a part of the page in a branch, texts in an SVG, and nested templates of Lit.
  * a11y-patterns.mjs: public UI patterns that no rule may report. a11y-still-reported.mjs: real defects that a rule must report.
  */
 import { patterns } from "./a11y-patterns.mjs";
@@ -1444,4 +1445,67 @@ tsx("heading-id", "+a11y-heading-has-content", 'return <h2 id="a" />;');
   // The server puts something else in the place of the tag, also of one without an end tag.
   const PART = '<th:block th:replace="~{f :: x}"/>';
   [["-", TITLE, PAGE("<main>x</main>", PART)], ["-", TITLE, PAGE("<main>x</main>", '<meta th:replace="~{f :: x}">')], ["-", TITLE, PAGE("<main>x</main>", '<link data-th-replace="~{f :: x}"/>')], ["+", TITLE, PAGE("<main>x</main>", '<meta th:content="a">')], ["-", MAIN, PAGE(PART)], ["-", MAIN, PAGE('<div layout:fragment="x"/>')], ["+", MAIN, PAGE('<div th:text="a"/>')], ["-", HEADING, PAGE(`<main><h1>a</h1>${PART}<h3>b</h3></main>`)], ["+", HEADING, PAGE("<main><h1>a</h1><hr/><h3>b</h3></main>")]].forEach(([sign, rule, source], i) => add(`self-closed-${i}.html`, `${sign}${rule}`, source));
+}
+
+// ---- Part 10: a part of the page in a branch, texts in an SVG, and nested templates of Lit ----
+{
+  const PAGE = (body, head = "<title>T</title>") => `<!DOCTYPE html>\n<html lang="en"><head>${head}</head><body>${body}</body></html>`;
+  // [if, else, end, a part of the page, if not]
+  const ENGINES = {
+    jinja: ["{% if a %}","{% else %}","{% endif %}",'{% include "a.html" %}',"{% if not a %}"],
+    erb: ["<% if a %>","<% else %>","<% end %>",'<%= render "a" %>',"<% if !a %>"],
+    php: ["<?php if ($a): ?>","<?php else: ?>","<?php endif; ?>","<?php include 'a.php'; ?>","<?php if (!$a): ?>"],
+    wp: ["<?php if ($a) { ?>","<?php } else { ?>","<?php } ?>","<?php get_template_part('a'); ?>","<?php if (!$a) { ?>"],
+    blade: ["@if($a)\n","\n@else\n","\n@endif\n","@include('a')","@if(!$a)\n"],
+    yield: ["@if($a)\n","\n@else\n","\n@endif\n","@yield('a')","@if(!$a)\n"],
+    go: ["{{ if .A }}","{{ else }}","{{ end }}",'{{ template "a" . }}',"{{ if not .A }}"],
+    hbs: ["{{#if a}}","{{else}}","{{/if}}","{{> a}}","{{#unless a}}"],
+    liquid: ["{% if a %}","{% else %}","{% endif %}","{% render 'a' %}","{% unless a %}"],
+    ejs: ["<% if (a) { %>","<% } else { %>","<% } %>","<%- include('a') %>","<% if (!a) { %>"],
+    razor: ["@if (a) {\n","\n} else {\n","\n}\n",'@Html.Partial("a")',"@if (!a) {\n"],
+    smarty: ["{if $a}","{else}","{/if}","{include file='a.tpl'}","{if !$a}"],
+    ftl: ["<#if a>","<#else>","</#if>",'<#include "a.ftl">',"<#if !a>"],
+    ssi: ["{% if a %}","{% else %}","{% endif %}",'<!--#include virtual="a.html" -->',"{% if not a %}"],
+  };
+  const X = "<h3>x</h3>";
+  for (const [name, [when, other, end, part, not]] of Object.entries(ENGINES)) {
+    const endNot = { hbs: "{{/unless}}", liquid: "{% endunless %}" }[name] || end;
+    [
+      ["+", `${when}${part}${other}${X}${end}`], ["+", `${when}${X}${other}${part}${end}`], ["+", `${when}${part}${end}${not}${X}${endNot}`],
+      ["-", `${when}${part}${end}${X}`], ["-", `${when}${part}${X}${end}`], ["-", `${part}${when}q${other}${X}${end}`], ["-", `${when}<div>${part}</div>${end}${when}${X}${end}`],
+    ].forEach(([sign, s], i) => add(`part-in-branch-${name}-${i}.html`, `${sign}${HEADING}`, PAGE(`<main><h1>a</h1>${s}</main>`)));
+    // A title, a landmark or a header that is missing has no branch: a part in one can bring it.
+    [part, `${when}${part}${end}`, `${when}${part}${other}${end}`].forEach((s, i) => {
+      add(`part-in-branch-${name}-title-${i}.html`, `-${TITLE}`, PAGE("<main>x</main>", s));
+      add(`part-in-branch-${name}-main-${i}.html`, `-${MAIN}`, PAGE(s));
+      add(`part-in-branch-${name}-table-${i}.html`, `-${HEADERS}`, `<table>${s}<tbody><tr><td>1</td><td>2</td></tr></tbody></table>`);
+    });
+  }
+  const each = (name, file, wrap, list) => list.forEach(([expected, s], i) => add(`${name}-${i}.${file}`, expected, wrap(s)));
+  each("part-in-branch", "svelte", (s) => `<h1>a</h1>${s}`, [[`+${HEADING}`, `{#if a}{@render children()}{:else}${X}{/if}`], [`+${HEADING}`, `{#if a}<div>{@render children()}</div>{:else}${X}{/if}`], [`+${HEADING}`, `{#if a}{@render children()}{/if}{#if !a}${X}{/if}`], [`-${HEADING}`, `{#if a}{@render children()}{/if}${X}`]]);
+  const JSX = (s) => `export const A = ({ a, n, children }) => (${s});`;
+  each("part-in-branch", "tsx", (s) => JSX(`<main><h1>a</h1>${s}</main>`), [[`+${HEADING}`, `{a ? (<div>\n{children}\n</div>) : (${X})}`], [`+${HEADING}`, `{a ? <>{children}</> : ${X}}`], [`-${HEADING}`, `{a ? <div>{children}</div> : null}${X}`], [`-${HEADING}`, `{children}{a ? <p>b</p> : ${X}}`]]);
+
+  // `<text>` in an SVG is a text of the label. The name of the control itself is none.
+  const RADIO = '<input type="radio" name="s"/>';
+  each("label-svg", "tsx", JSX, [
+    ...["<text>XL</text>", "<text>{n}</text>", "<g><text><tspan>XL</tspan></text></g>", "<title>x</title>"].map((t) => [`-${LABEL}`, `<label>${RADIO}<svg><circle/>${t}</svg></label>`]),
+    [`-${LABEL}`, '<div><label htmlFor="q"><svg><text>XL</text></svg></label><input id="q"/></div>'], [`-${LABEL}`, `<label>${RADIO}<svg aria-label="x"/></label>`], [`-${LABEL}`, '<label><input aria-labelledby="e"/><span/></label>'],
+    [`+${LABEL}`, `<label>${RADIO}<svg><text></text><path/></svg></label>`], [`+${LABEL}`, `<label>${RADIO}<svg aria-hidden="true"><text>XL</text></svg></label>`],
+  ]);
+  // A button and a link get the same answer.
+  for (const [tag, rule] of [["button", BUTTON], ["a", LINK]]) {
+    each(`svg-text-${tag}`, "tsx", (t) => JSX(`<${tag}${tag === "a" ? ' href="/x"' : ""}><svg><circle/>${t}</svg></${tag}>`), [[`-${rule}`, "<text>XL</text>"], [`-${rule}`, "<text>{n}</text>"], [`+${rule}`, "<text></text>"]]);
+  }
+  each("label-labelledby", "html", (s) => PAGE(`<main><p id="e">D</p><p id="empty"></p>${s}</main>`), [
+    ...["no", "empty"].map((id) => [`+${LABEL}`, `<label class="switch"><input type="checkbox" aria-labelledby="${id}"><span class="slider"></span></label>`]), [`+${LABEL}`, '<label><textarea aria-labelledby="no"></textarea></label>'], [`+${SELECT}`, '<label><b><select aria-labelledby="no"><option>a</option></select></b></label>'],
+    [`-${LABEL}`, '<label class="switch"><input type="checkbox" aria-labelledby="e"><span class="slider"></span></label>'], [`-${LABEL}`, '<label>x<input aria-labelledby="no"></label>'], [`-${LABEL}`, `<label>${RADIO}<svg><text>Dark</text></svg></label>`],
+  ]);
+
+  // Lit: a nested template is read alone. In the one around it, its place can hold a heading when it has one, or a component.
+  each("lit-nested", "ts", (s) => `import { LitElement, html } from "lit";\nexport class A extends LitElement {\n  render() {\n    return html\`<main><h1>S</h1>${s}<h3>F</h3></main>\`;\n  }\n}`, [
+    ...["${this.l ? html`<h2>L</h2>` : html`<h2>R</h2><p>${this.c}</p>`}", "${l.map((i) => html`<h2>${i}</h2>`)}", "${when(a, () => html`<div><h2>x</h2></div>`)}", '${a ? html`<my-card></my-card>` : ""}', '${a ? html`${this.renderIt()}` : ""}', '${a ? html`<div>${l.map((i) => html`<h2>x</h2>`)}</div>` : ""}'].map((s) => [`-${HEADING}`, s]),
+    ...["${l.map((i) => html`<p>${i}</p>`)}", '${a ? html`<sl-icon></sl-icon>` : ""}', '<p>${a ? html`<h2>b</h2>` : ""}</p>', '${"<h2>"}'].map((s) => [`+${HEADING}`, s]),
+  ]);
+  add("lit-nested-table.ts", `+${HEADERS}`, 'import { html } from "lit";\nconst t = html`<table><tbody>${l.map((i) => html`<tr><td><my-a></my-a></td><td>${i}</td></tr>`)}<tr><td>1</td><td>2</td></tr></tbody></table>`;');
 }
