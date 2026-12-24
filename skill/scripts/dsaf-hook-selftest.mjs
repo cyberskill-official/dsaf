@@ -16893,6 +16893,162 @@ export function runSelfTest({
       }
     }
   });
+  section("r14-checker-67", () => {
+    // R14-checker-67: a reset on a state without `:focus` is judged in that state, with focus and without.
+    {
+      const lines = (css) => scanUiContent(css, "a.css", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").map((f) => f.line);
+      const [other, ring] = [".b:focus { box-shadow: none; }", "{ outline: 2px solid red; }"];
+      for (const [css, expected] of [
+        ...[".b:hover", ".b:active", ".b.on", ".b[aria-pressed=true]", ".b.on:hover"].flatMap((state) => [
+          [`${other}\n${state} { outline: 0; }\n${state}:focus-visible ${ring}`, []],
+          [`${other}\n${state} { outline: 0; }\n${state}:focus-visible { background: navy; }`, []],
+          [`${other}\n${state} { outline: 0; }`, [2]],
+          [`${other}\n${state} { outline: 0; border: 1px solid red; }\n${state}:focus { border-color: red; }`, [2]],
+          [`.b:focus { background: navy; }\n${state} { outline: 0; background: red; }`, [2]],
+        ]),
+        [`${other}\n@media (max-width: 600px) { .b { outline: 0; } .b:focus-visible ${ring} }`, []],
+        // The focus gives the look of the hover too: a list and the same rules one by one.
+        [".b:hover, .b:focus { outline: 0; background: navy; }", []],
+        [".b:hover { outline: 0; background: navy; }\n.b:focus { background: navy; }", []],
+        [".b:hover { outline: 0; background: navy; }\n.b:focus { box-shadow: none; }", [1]],
+        [".b:focus { border: 1px solid transparent; }\n.b:hover { outline: 0; border: 1px solid red; }", [2]],
+        // Pressed in the block, `.b:active` takes the ring and the border away.
+        [`@media (max-width: 600px) { .b:focus ${ring} }\n.b:focus { border: 1px solid red; }\n.b:active { outline: 0; }\n@media (max-width: 600px) { .b:active { border: 0; } }`, [3]],
+      ]) assert.deepEqual(lines(css), expected, `R14-checker-67 ${css}`);
+
+      let seed = 67;
+      const random = (n) => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) % n;
+      };
+      const pick = (list) => list[random(list.length)];
+      const reset = ["outline: 0", { outline: "none" }];
+      const look = () => {
+        const color = pick(["navy", "red", "transparent"]);
+        return pick([[`border-color: ${color}`, { color }], [`border: 1px solid ${color}`, { width: "1px", color }], ["border: 0", { width: "0", color: "text" }], [`box-shadow: 0 0 0 2px ${color}`, { shadow: color }], ["box-shadow: none", { shadow: "transparent" }], [`background: ${color}`, { background: color }]]);
+      };
+      const isSeen = (key, style) => (key === "color" || key === "width" ? (style.color || "transparent") !== "transparent" && style.width !== "0" : style[key] !== "transparent");
+      let count = 0;
+      for (let i = 0; i < 1200; i++) {
+        const pointer = pick([":hover", ":active"]);
+        const state = () => ({ isOn: random(3) === 0, isPointed: random(2) === 0 });
+        const asked = pick([{ isOn: true, isPointed: false }, { isOn: false, isPointed: true }, { isOn: true, isPointed: true }]);
+        const rules = [{ ...asked, decls: random(2) ? [reset] : [reset, look()] }];
+        if (random(2)) rules.push({ decls: [look()] });
+        if (random(4)) rules.push({ isFocus: true, decls: [look()] });
+        if (random(4)) rules.push({ ...pick([asked, {}, state()]), isFocus: true, decls: [random(2) ? ["outline: 2px solid red", { outline: "ring" }] : look()] });
+        if (random(3) === 0) rules.push({ ...state(), decls: [look()] });
+        rules.sort(() => random(2) - 0.5);
+        const css = rules.map((rule) => `.x${rule.isOn ? ".on" : ""}${rule.isPointed ? pointer : ""}${rule.isFocus ? ":focus" : ""} { ${rule.decls.map(([text]) => text).join("; ")}; }`).join("\n");
+        const isFor = (rule, at) => ["isOn", "isPointed", "isFocus"].every((key) => !rule[key] || at[key]);
+        const styleOf = (at) => {
+          const style = {};
+          for (const rule of rules.filter((one) => isFor(one, at))) {
+            const weight = ["isOn", "isPointed", "isFocus"].filter((key) => rule[key]).length;
+            for (const [key, value] of rule.decls.flatMap(([, set]) => Object.entries(set))) if (!style[key] || weight >= style[key].weight) style[key] = { value, weight };
+          }
+          return Object.fromEntries(Object.entries(style).map(([key, { value }]) => [key, value]));
+        };
+        const isLost = [asked.isOn, true].some((isOn) => {
+          if (isOn && !rules.some((rule) => rule.isOn)) return false;
+          const at = { isOn, isPointed: asked.isPointed };
+          const [rest, focus] = [styleOf(at), styleOf({ ...at, isFocus: true })];
+          const [off, offFocus] = [styleOf({ isOn }), styleOf({ isOn, isFocus: true })];
+          const isGiven = (key) => rules.some((rule) => rule.isFocus && isFor(rule, { ...at, isFocus: true }) && rule.decls.some(([, set]) => key in set));
+          return focus.outline === "none" && !Object.keys(focus).some((key) => isGiven(key) && isSeen(key, focus) && (focus[key] !== rest[key] || (at.isPointed && offFocus[key] === focus[key] && off[key] !== focus[key] && isSeen(key, offFocus))));
+        });
+        assert.equal(lines(css).length > 0, isLost, `R14-checker-67\n${css}`);
+        if (isLost) count++;
+      }
+      assert.ok(count > 200 && count < 1000, `R14-checker-67: the sheets hold both results (${count})`);
+    }
+  });
+  section("r14-checker-68", () => {
+    // R14-checker-68: a component in a selector of a styled template (`${Icon}:focus`) is read like a class in a stylesheet.
+    {
+      const naked = (text, file) => {
+        const found = scanUiContent(text, file, { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked");
+        countBadBranches(found);
+        return found;
+      };
+      const [off, ring] = ["outline: none;", "box-shadow: 0 0 0 2px red;"];
+      const template = (text, before = "") => naked(`${before}const Z = styled.button\`${text}\`;\n`, "a.tsx");
+      for (const [text, expected, before] of [
+        [`\${Icon} { &:focus { ${off} } } &:focus-visible { ${ring} }`, 1],
+        [`\${Icon}:focus { ${off} } &:focus-visible { ${ring} }`, 1],
+        [`\${Icon} { &:focus { ${off} } } \${Icon}:focus-visible { ${ring} }`, 0],
+        [`\${Icon}:focus { ${off} } \${Icon} { &:focus-visible { ${ring} } }`, 0],
+        [`\${A}:focus { ${off} } \${B}:focus { ${ring} }`, 1],
+        [`\${A} { ${off} }`, 1],
+        [`&\${A}:focus { ${off} } &\${B}:focus-visible { ${ring} }`, 1],
+        [`\${A} &:focus { ${off} } \${B} &:focus-visible { ${ring} }`, 1],
+        [`\${A} + \${B}:focus { ${off} } \${A}:focus-visible { ${ring} }`, 1],
+        [`\${A} + \${B}:focus { ${off} } \${A} + \${B}:focus-visible { ${ring} }`, 0],
+        [`\${A}:focus,\n\${B}:focus { ${off} } \${A}:focus-visible { ${ring} }`, 1],
+        [`\${A.B}:focus { ${off} } \${A.C}:focus-visible { ${ring} }`, 1],
+        [`\${ A }:focus { ${off} } \${A}:focus-visible { ${ring} }`, 0],
+        [`\${A}\${A}:focus { ${off} } \${A}\${A}:focus-visible { ${ring} }`, 0],
+        [`@media (min-width: 9px) { \${A}:focus { ${off} } } \${B}:focus-visible { ${ring} }`, 1],
+        [`.\${name}:focus { ${off} } .\${other}:focus-visible { ${ring} }`, 1],
+        [`.\${name}-a:focus { ${off} } .\${name}-a:focus-visible { ${ring} }`, 0],
+        [`\${A} { border: 1px solid red; } \${A}:focus { ${off} border-color: red; }`, 1],
+        // The component has a ring of its own, and gives it to nobody else.
+        [`\${Icon}:focus { ${off} }`, 0, `const Icon = styled.a\`&:focus-visible { ${ring} }\`;\n`],
+        [`\${Icon}:focus { ${off} }`, 0, `const Icon = styled.a({ "&:focus-visible": { boxShadow: "0 0 0 2px red" } });\n`],
+        [`\${Icon} { color: red; } &:focus { ${off} }`, 1, `const Icon = styled.a\`&:focus-visible { ${ring} }\`;\n`],
+        // Mixins, media queries and values are no selectors.
+        [`\${Ring} &:focus { ${off} }`, 0, `const Ring = css\`&:focus-visible { ${ring} }\`;\n`],
+        [`\${Reset}\n &:focus { ${off} } &:focus-visible { ${ring} }`, 0],
+        [`\${media.tablet} { &:focus { ${off} } } &:focus-visible { ${ring} }`, 0],
+        [`\${TABLET} { &:focus { ${off} } } &:focus-visible { ${ring} }`, 0],
+        [`@media \${Tablet} { &:focus { ${off} } } &:focus-visible { ${ring} }`, 0],
+        [`&:focus { ${off} box-shadow: 0 0 0 2px \${Color}; }`, 0],
+        [`\${Icon}:\${state} { ${off} } \${Icon}:focus-visible { ${ring} }`, 0],
+      ]) assert.equal(template(text, before).length, expected, `R14-checker-68 ${before ?? ""}${text}`);
+      assert.deepEqual(
+        template(`\${A.B}:focus, .\${size}-x \${Icon}:focus { ${off} }`).map((f) => [f.column, f.defectCount, /on `(.*?)` without/.exec(f.message)[1]]),
+        [[66, 2, ".dsaf-styled-root ${A.B}:focus, .dsaf-styled-root .${size}-x ${Icon}:focus"]],
+        "R14-checker-68 the message has what the user wrote"
+      );
+      for (const [text, file] of [["const Z = styled.button`.icon${size}:focus, .b__${el}:focus { outline: none; }`;", "a.tsx"], [".b__#{$el}:focus { outline: none; }", "a.scss"]]) {
+        assert.ok(naked(text, file)[0].message.includes(file === "a.tsx" ? "root .icon${size}:focus, .dsaf-styled-root .b__${el}:focus`" : "`.b__#{$el}:focus`"), `R14-checker-68 ${text}`);
+      }
+
+      // The same text as a stylesheet, with a class of the same length for each hole.
+      let seed = 68;
+      const random = (n) => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) % n;
+      };
+      const pick = (list) => list[random(list.length)];
+      const holes = [["${A}", ".qa0"], ["${B}", ".qb0"], ["${Row.Cell}", ".qc00000000"], [".${name}-x", ".qd00000-x"]];
+      let count = 0;
+      for (let i = 0; i < 400; i++) {
+        const [one, two] = [pick(holes), pick(holes)];
+        const rules = Array.from({ length: 2 + random(3) }, () => {
+          const [a, b] = [pick([one, two]), pick([one, two])];
+          const selector = pick([(k) => a[k], (k) => a[k], (k) => `&${a[k]}`, (k) => `${a[k]} &`, (k) => `${a[k]} + ${b[k]}`, (k) => `${a[k]}${b[k]}`, (k) => `&:hover ${a[k]}`, () => "&", (k) => `&:not(${a[k]})`, (k) => `${a[k]}, ${b[k]}`]);
+          const body = `${random(5) < 2 ? off : ""} ${pick([ring, "box-shadow: none;", "border: 1px solid red;", "border-color: navy;", ""])}`;
+          return { selector, state: pick(["", ":focus", ":focus-visible", ":hover"]), body, isIn: random(4) === 0 };
+        });
+        const flat = (k) => rules.map(({ selector, state, body, isIn }) => (isIn ? ["@media (min-width: 9px) { ", " }"] : ["", ""]).join(`${selector(k).replaceAll(", ", `${state}, `)}${state} { ${body} }`)).join("\n");
+        const nested = (k) => rules.map(({ selector, state, body, isIn }) => `${selector(k)} { ${(isIn ? ["@media (min-width: 9px) { ", " }"] : ["", ""]).join(`&${state} { ${body} }`)} }`).join("\n");
+        const found = [flat, nested].map((write) => {
+          const [heads, texts] = [["const Z = styled.button`", ".dsaf-styled-root{"], [write(0), write(1)]];
+          const [inTemplate, inSheet] = [naked(`${heads[0]}${texts[0]}\`;`, "a.tsx"), naked(`${heads[1]}${texts[1]}}`, "a.scss")].map((list, k) => list.map((f) => [f.line, f.line === 1 ? f.column - heads[k].length : f.column, f.defectCount]));
+          assert.deepEqual(inTemplate, inSheet, `R14-checker-68\n${texts.join("\n--\n")}`);
+          return inTemplate.length;
+        });
+        assert.equal(found[0], found[1], `R14-checker-68 flat and nested\n${flat(0)}\n--\n${nested(0)}`);
+        if (found[0] > 0) count++;
+      }
+      assert.ok(count > 60 && count < 340, `R14-checker-68: the templates hold both results (${count})`);
+    }
+  });
   section("r14-checker-58", () => {
     // R14-checker-58: the time to compare the states grows with the sheet.
     {

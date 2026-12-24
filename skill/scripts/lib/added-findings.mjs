@@ -46,8 +46,8 @@ function contentAt(src, start) {
 /** One spelling for a selector, where white space can be a combinator. */
 const spelled = (selector) => selector.replace(/["']/g, "").replace(/:where\(([^(),]*)\)/gi, "$1").replace(/\s+/g, " ").replace(/ ?([>+~,]) ?/g, "$1").replace(/([([]) | (?=[)\]])/g, "$1").trim();
 /**
- * A `${...}` in a selector is one word, with what is in it: `[(,` there is no part of the selector. The scan has spaces in its place,
- * so `withoutHoles` is what the scan saw.
+ * A `${...}` in a selector is one word, with what is in it: `[(,` there is no part of the selector. The scan has a class or spaces in
+ * its place (selectorHoleWord in dsaf-hook.mjs), so `withoutHoles` is what the scan saw of a mixin or a media query.
  */
 const HOLE_RE = /\uf8fe[^\uf8ff]*\uf8ff/g;
 const asWord = (hole) => `\uf8fe${normalizeUnit(hole).replace(/[^\w$]/g, (c) => (c < "\x80" ? String.fromCharCode(0xe000 + c.charCodeAt(0)) : c))}\uf8ff`;
@@ -93,8 +93,10 @@ const flatSelectors = (levels) => listOf(levels).flatMap(({ told }) => told);
 function selectorsAt(levels, bad) {
   if (!levels.join().match(HOLE_RE)) return bad.map(({ selector }) => spelled(selector));
   const list = listOf(levels, bad.some(({ selector }) => selector.includes(ROOT)) ? ROOT : "");
+  const all = list.flatMap(({ told }) => told);
+  if (bad.every(({ of }) => of === all.length)) return bad.map(({ at }) => all[at]);
   const size = list.reduce((n, { seen }) => n + seen, 0);
-  if (bad.some(({ of }) => of !== size)) return list.flatMap(({ told }) => told); // not the list that the scan had
+  if (bad.some(({ of }) => of !== size)) return all; // not the list that the scan had
   const places = new Set(bad.map(({ at }) => at));
   let n = 0;
   return list.flatMap(({ seen, told }) => {

@@ -1079,7 +1079,26 @@ function nestedSelectorPlaceholder(parentResolved) {
 
 // A selector as a message shows it: a placeholder parent reads as the first branch of the list it stands for.
 export function displayCssSelector(selector) {
-  return String(selector ?? "").replace(NESTED_PARENT_PLACEHOLDER_RE, (m) => NESTED_PARENT_LABELS.get(m) || ":is(...)");
+  const text = String(selector ?? "").replace(NESTED_PARENT_PLACEHOLDER_RE, (m) => NESTED_PARENT_LABELS.get(m) || ":is(...)");
+  if (!text.includes(".dsaf-styled-root")) return text;
+  // The words of selectorHoleWord.
+  return text.replace(/\.([A-Za-z][\w-]*?)__(?!\w)|_([A-Za-z][\w-]*?)_-/g, (_, name, part) => `\${${(name ?? part).replaceAll("-", ".")}}`);
+}
+/**
+ * The word for a `${...}` in a selector of a template, so that the scan reads the selector as in a stylesheet: `${Icon}` is the class
+ * `.Icon__`, `.${size}` is `._size_-`, both as long as the hole. "" for a hole that is no selector, or that can be a mixin or a media
+ * query. `head`: the selector up to the hole, `tail`: the text after it.
+ * `before`: the word of a hole that ends here (`${A}${B}`).
+ */
+function selectorHoleWord(hole, head, tail, before) {
+  const name = /^\$\{ *([A-Za-z]\w*(?:\.[A-Za-z]\w*)*) *\}$/.exec(hole)?.[1];
+  if (!name || head.endsWith(":")) return ""; // `:${hover}`
+  const word = name.replaceAll(".", "-");
+  const isComponent = /(?:^|\.)[A-Z](?![A-Z_][A-Z\d_]*$)\w*$/.test(name); // not `MOBILE`
+  if (isComponent ? !before && /[-_.#=["']$/.test(head) : !before.startsWith(".") && /[.#[][\w="'-]*$|-$/.test(head)) return `_${word}_-`; // a part of a name
+  // Alone, `${tablet} {` can be a media query, and a hole at the end of its line a mixin.
+  const isSelector = head.trim() !== "" || /^(?:[:.[#]|[ \t]*[>+~,])/.test(tail) || (isComponent && !/^[ \t]*\n\s*[^\s{,]/.test(tail));
+  return isSelector ? `.${word}__` : "";
 }
 
 // `priorListLevels`: how many rules above the child were themselves written as a selector list.
@@ -12493,10 +12512,26 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
   };
   const restOf = (el, conds) => cascade(rulesFor("rest", el, conds));
   const pointerOff = (el) => ({ ...el, simple: withoutPointer(el.simple), around: el.around.map((at) => ({ ...at, simple: withoutPointer(at.simple) })), isHover: false });
-  /** The element whose focus is asked about: a rule for the hover alone (`.x:hover, .x:focus`) is about `.x`. */
+  /** The element whose focus is asked about, in the state that the selector names. */
   const focusedElement = (selector) => {
     const el = selectorElement(selector);
-    return el.isHover && !el.isFocus ? pointerOff(el) : el;
+    return { ...el, isHoverAlone: el.isHover && !el.isFocus };
+  };
+  /**
+   * The look of the same state without `focus`. For a rule on the hover alone, a look that the focus gives without the hover too
+   * counts as that of the focus, so it is compared with the look without both: `.x:hover, .x:focus { … }` shows the focus.
+   */
+  const withoutFocus = (el, conds, focus) => {
+    const rest = restOf(el, conds);
+    if (!el.isHoverAlone) return rest;
+    const off = restOf(pointerOff(el), conds);
+    const offFocus = cascade([{ values: off }, ...rulesFor("focus", pointerOff(el), conds)]);
+    for (const [prop, { value }] of focus) {
+      if (rest.get(prop)?.value !== value || offFocus.get(prop)?.value !== value || !isDrawn(prop, offFocus)) continue;
+      if (off.has(prop)) rest.set(prop, off.get(prop));
+      else rest.delete(prop);
+    }
+    return rest;
   };
   const hoverOf = (el, conds) => ({
     rest: restOf(pointerOff(el), conds),
@@ -12533,16 +12568,16 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
   const isChangedOn = (el, conds) => {
     const rules = rulesFor("focus", el, conds);
     if (rules.some((rule) => rule.isOpen)) return true;
-    const rest = restOf(el, conds);
     const focus = cascade(rules);
+    const rest = withoutFocus(el, conds, focus);
     const all = cascade([{ values: rest }, { values: focus }]); // `border-color` shows nothing on a border that has no width at rest
     return [...focus].some(([prop, now]) => isDrawn(prop, /^(?:tw:)?border/.test(prop) ? all : focus) && isChange(prop, now, rest.get(prop)));
   };
   /** Does what the cascade leaves of the focus rules show the focus with a border, shadow or background? False when a value is not told. */
   const isShownOn = (el, conds) => {
     const rules = rulesFor("focus", el, conds);
-    const rest = restOf(el, conds);
     const focus = cascade(rules);
+    const rest = withoutFocus(el, conds, focus);
     const told = [...rest, ...focus].map(([, d]) => d);
     if (rules.some((rule) => rule.isOpen || rule.el.isWithin) || told.some((d) => d.value === null || Boolean(d.isUtility) !== Boolean(told[0].isUtility))) return false;
     const all = cascade([{ values: rest }, { values: focus }]);
@@ -12559,7 +12594,7 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
     return rules.every((rule) => {
       // An element that both rules are for.
       const simple = new Set([...el.simple, ...rule.el.simple]);
-      const at = [{ ...el, simple }, { ...rule.el, simple }].find((both) => isRuleFor(rule.el, both) && isRuleFor(el, both));
+      const at = [{ ...el, simple }, { ...rule.el, simple, isHoverAlone: el.isHoverAlone }].find((both) => isRuleFor(rule.el, both) && isRuleFor(el, both));
       if (!at) return false;
       const all = [...new Set([...conds, ...rule.conds])];
       const key = JSON.stringify([[...at.simple], at.around.map(({ simple, comb }) => [comb, ...simple]), all]);
@@ -12574,7 +12609,7 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
     for (const rule of rulesOf("focus", el)) {
       if (rule.conds.length <= conds.length || !isWithinConds({ conds }, rule.conds) || rule.conds.some((c) => /^@media (?:only )?print\b/.test(c))) continue;
       const key = JSON.stringify(rule.conds);
-      within.set(key, { conds: rule.conds, isAsked: within.get(key)?.isAsked || [...rule.values.keys()].some((prop) => /outline/.test(prop)) });
+      within.set(key, { conds: rule.conds, isAsked: within.get(key)?.isAsked || [...rule.values.keys()].some((prop) => /outline(?!-offset)/.test(prop) && !isDrawn(prop, rule.values)) });
     }
     return [...within.values()].filter(({ isAsked }) => !isAsked).map((block) => block.conds);
   };
@@ -12593,15 +12628,17 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
     return ![...withoutPointer(el.simple)].some((part) => POINTER_OR_FOCUS_NAME_RE.test(part)) && isUnchanged(selector, conds) && rulesFor("other", el, conds).length === 0;
   };
   const changesOf = (blk, selector) => {
-    const rest = restOf(focusedElement(selector), blk.conditions || []);
-    return blankDecls(blk.body || "", lookDecls(blk.body).filter((d) => isWanted(d.prop) && d.value !== null && rest.get(d.prop)?.value === d.value));
+    const decls = lookDecls(blk.body);
+    const rest = withoutFocus(focusedElement(selector), blk.conditions || [], decls.map((d) => [d.prop, d]));
+    return blankDecls(blk.body || "", decls.filter((d) => isWanted(d.prop) && d.value !== null && rest.get(d.prop)?.value === d.value));
   };
   /** Does a focus rule change the background of the element of `selector`? */
   const hasFocusBackground = (selector, conds) => {
     const el = focusedElement(selector);
     if (el.pseudo) return false;
-    const now = cascade(rulesFor("focus", el, conds).filter((rule) => !rule.el.isWithin)).get("background");
-    const before = restOf(el, conds).get("background");
+    const focus = cascade(rulesFor("focus", el, conds).filter((rule) => !rule.el.isWithin));
+    const now = focus.get("background");
+    const before = withoutFocus(el, conds, focus).get("background");
     return Boolean(now) && (now.value === null || backgroundDeclDrawsColor({ prop: "background", val: now.value })) && !(before && ((now.value !== null && before.value === now.value) || before.imp > now.imp));
   };
   return { restOf, hoverOf, isUnchanged, isLost, changesOf, hasFocusBackground, isShown };
@@ -26525,6 +26562,7 @@ function createCssTemplateScanner(styleScan) {
     let segHead = "";
     let segInDecl = null;
     let nextNlRel = -2;
+    let segTail = -1; // the `{`, `}` or `;` after the holes of this text
     for (const [es, ee] of tr.exprSpans || []) {
       const sRel = es - tr.start;
       const eRel = ee - tr.start;
@@ -26652,7 +26690,18 @@ function createCssTemplateScanner(styleScan) {
         }
         for (let k = 0; k < tok.length; k++) innerChars[sRel + k] = tok[k];
       }
-      tplExprMeta.push({ es, ee, sRel, eRel, inDeclVal });
+      let word = "";
+      if (!inDeclVal && !/^\s*@/.test(segHead)) {
+        if (segTail < sRel) for (segTail = eRel; segTail < commentFreeRaw.length && !/[{};]/.test(commentFreeRaw[segTail]); ) segTail = tplSpanRel.get(segTail) ?? segTail + 1;
+        const name = commentFreeRaw[segTail] === "{" ? commentFreeRaw.slice(sRel, eRel) : "";
+        const last = tplExprMeta.at(-1);
+        const mixin = styleScan.resolveStyledVarBefore(name.slice(2, -1).trim(), tr.outerStart);
+        if (!mixin?.tr || !/^css\b/.test(styleScan.nonStyleClean.slice(mixin.tr.outerStart, mixin.tr.outerStart + 4))) {
+          word = selectorHoleWord(name, segHead.trim() && innerChars.slice(Math.max(lastDelim + 1, sRel - 80), sRel).join(""), commentFreeRaw.slice(eRel, eRel + 80), last?.eRel === sRel ? last.word : "");
+        }
+        for (let k = 0; k < word.length; k++) innerChars[eRel - word.length + k] = word[k];
+      }
+      tplExprMeta.push({ es, ee, sRel, eRel, inDeclVal, word });
     }
     const encBlk = scanOpts.enclosingBlock || tr.enclosingBlock || null;
     const rootSel = String(scanOpts.rootSelectorPrefix || encBlk?.resolvedSelector || encBlk?.selector || ".dsaf-styled-root").trim() || ".dsaf-styled-root";
@@ -26692,7 +26741,7 @@ function createCssTemplateScanner(styleScan) {
         (tplMatchList
           ? tplMatchList.find((r) => r !== tr && r !== scanOpts._skipTpl && !visitedTpls.has(r) && r.outerStart === ul)
           : null) || (varBinding?.tr && varBinding.tr !== tr && varBinding.tr !== scanOpts._skipTpl && !visitedTpls.has(varBinding.tr) ? varBinding.tr : null);
-      containingBlk.isOpen = true; // the interpolation can hold a focus style
+      if (!meta.word) containingBlk.isOpen = true; // the interpolation can hold a focus style
       const computeInterpOrder = () => {
         const absPos = tr.start + meta.sRel;
         const relInBlk = absPos - (containingBlk.bodyStart || tr.start);
@@ -26703,9 +26752,11 @@ function createCssTemplateScanner(styleScan) {
         }
         return absPos;
       };
+      // The own rules of a component that the selector names are for that component.
+      const addInterpBlocks = (list) => interpSafetyBlocks.push(...(meta.word ? rebaseStyledBlocksOnto(list, meta.word, null) : rebaseStyledBlocksOnto(list, effSel, containingBlk, computeInterpOrder())));
       if (childTr) {
         const childBlocks = scanCssTemplateSpanFloor(childTr, { emitFindings: false, _visitedTpls: visitedTpls, _skipTpl: scanOpts._skipTpl });
-        for (const item of rebaseStyledBlocksOnto(childBlocks, effSel, containingBlk, computeInterpOrder())) interpSafetyBlocks.push(item);
+        addInterpBlocks(childBlocks);
         continue;
       }
       const childPc =
@@ -26721,9 +26772,10 @@ function createCssTemplateScanner(styleScan) {
           allowExternal,
           { emitFindings: false }
         );
-        for (const item of rebaseStyledBlocksOnto(callBlocks, effSel, containingBlk, computeInterpOrder())) interpSafetyBlocks.push(item);
+        addInterpBlocks(callBlocks);
         continue;
       }
+      if (meta.word) continue;
       if (!/(?<![a-zA-Z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+|\s*\()|css\s*(?:\(|`)|createGlobalStyle\s*(?:\(|`)|keyframes\s*(?:\(|`))/.test(rawExpr)) {
         const { values, hasConditionalFalsy } = extractJsStyleExprValues(unwrapped[0].expr, unwrapped[0].offset, null);
         if (!hasConditionalFalsy && values.length === 1 && !values[0].underCond) {
@@ -26758,7 +26810,7 @@ function createCssTemplateScanner(styleScan) {
       const effSel = blk.resolvedSelector || blk.selector;
       checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus);
     }
-    for (const meta of tplExprMeta) {
+    for (const meta of tplExprMeta.filter((one) => !one.word)) {
       const rawExpr = styleScan.nonStyleClean.slice(meta.es + 2, meta.ee - 1);
       if (meta.inDeclVal) {
         let declStart = meta.sRel - 1;
