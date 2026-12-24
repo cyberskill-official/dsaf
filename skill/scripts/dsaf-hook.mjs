@@ -1097,7 +1097,8 @@ function selectorHoleWord(hole, head, tail, before) {
   const isComponent = /(?:^|\.)[A-Z](?![A-Z_][A-Z\d_]*$)\w*$/.test(name); // not `MOBILE`
   if (isComponent ? !before && /[-_.#=["']$/.test(head) : !before.startsWith(".") && /[.#[][\w="'-]*$|-$/.test(head)) return `_${word}_-`; // a part of a name
   // Alone, `${tablet} {` can be a media query, and a hole at the end of its line a mixin.
-  const isSelector = head.trim() !== "" || /^(?:[:.[#]|[ \t]*[>+~,])/.test(tail) || (isComponent && !/^[ \t]*\n\s*[^\s{,]/.test(tail));
+  const isQuery = /(?:^|\.)(?:media(?:quer(?:y|ies))?|mq|quer(?:y|ies)|breakpoints?|screens?|devices?|viewports?|bp)\./i.test(name); // `Media.Tablet`
+  const isSelector = head.trim() !== "" || /^(?:[:.[#]|[ \t]*[>+~,])/.test(tail) || (isComponent && !isQuery && !/^[ \t]*\n\s*[^\s{,]/.test(tail));
   return isSelector ? `.${word}__` : "";
 }
 
