@@ -224,7 +224,7 @@ export function runSelfTest({
     const r4CssAfter = readFileSync(r4Css, "utf8");
     assert.doesNotMatch(r4CssAfter, /var\(--ring\)/, "Compound outline without semicolon must not leave trailing var(--ring)");
     assert.match(r4CssAfter, /#main-content:focus\s*\{\s*outline:\s*none;\s*\}/, "Safe #main-content:focus on same line must remain untouched");
-    assert.match(r4CssAfter, /\.r4-bad:focus:not\(:focus-visible\)/, "Flagged .r4-bad:focus on same line must scope safely");
+    assert.match(r4CssAfter, /\.r4-bad:focus:where\(:not\(:focus-visible\)\)/, "Flagged .r4-bad:focus on same line must scope safely");
     assert.match(r4CssAfter, /\.r4-card:focus\s*\{\s*color:\s*var\(--focus-fg\)/, "Non-outline :focus declaration must preserve :focus selector");
     assert.match(r4CssAfter, /\.r4-card:focus-visible\s*\{[\s\S]*outline:\s*2px solid/, ".r4-card must gain :focus-visible outline rule");
     // A focus background change is the indicator (dsaf/no-outline-none-naked does not report it), so fix leaves it alone.
@@ -305,7 +305,7 @@ export function runSelfTest({
     assert.equal(readFileSync(join(r6Fix, "packages/ui/src/root-protected.css"), "utf8"), ".rp { transition: all 100ms; }\n");
     assert.equal(r6Applied.afterFloor, 2, "Only root-protected.css and manual .pseudo:before may remain");
     const r6After = readFileSync(r6Css, "utf8");
-    assert.match(r6After, /\.nosemi:focus:not\(:focus-visible\)\s*\{\s*outline: none\s*\}/);
+    assert.match(r6After, /\.nosemi:focus:where\(:not\(:focus-visible\)\)\s*\{\s*outline: none\s*\}/);
     assert.match(r6After, /\.nosemi:focus-visible\s*\{[\s\S]*outline: 2px solid/);
   });
 
@@ -363,8 +363,8 @@ export function runSelfTest({
     assert.equal(r9Res.afterFloor, 0);
     const r9CssAfter = readFileSync(join(r9Fix, "src/r9.css"), "utf8");
     assert.equal((r9CssAfter.match(/\.btn:focus-visible\b/g) || []).length, 1, "Existing custom .btn:focus-visible rule must not be duplicated");
-    assert.match(r9CssAfter, /\.btn:focus:not\(:focus-visible\) \{ outline: none; \}/);
-    assert.match(r9CssAfter, /\.a:not\(:focus-visible\), \.b:focus:not\(:focus-visible\) \{ outline: none; \}/);
+    assert.match(r9CssAfter, /\.btn:focus:where\(:not\(:focus-visible\)\) \{ outline: none; \}/);
+    assert.match(r9CssAfter, /\.a:not\(:focus-visible\), \.b:focus:where\(:not\(:focus-visible\)\) \{ outline: none; \}/);
     assert.match(r9CssAfter, /\.b:focus-visible \{ outline: 2px solid/);
   });
 
@@ -390,7 +390,7 @@ export function runSelfTest({
     const r10CssAfter = readFileSync(join(r10Fix, "src/r10.css"), "utf8");
     assert.equal((r10CssAfter.match(/\.a:focus-visible/g) || []).length, 1, "Existing .a:focus-visible must not be duplicated when inserting .b:focus-visible");
     assert.match(r10CssAfter, /\.b:focus-visible \{ outline: 2px solid/);
-    assert.match(r10CssAfter, /\.c:focus:not\(:focus-visible\)/, "Multiline !important outline shorthand must be scoped instead of skipped");
+    assert.match(r10CssAfter, /\.c:focus:where\(:not\(:focus-visible\)\)/, "Multiline !important outline shorthand must be scoped instead of skipped");
     assert.match(r10CssAfter, /\.c:focus-visible \{ outline: 2px solid/);
     assert.equal(
       readFileSync(join(r10Fix, "src/comment-sel.css"), "utf8"),
@@ -444,10 +444,10 @@ export function runSelfTest({
     const notfvAfter = readFileSync(join(r12Fix, "src/notfv.css"), "utf8");
     assert.doesNotMatch(notfvAfter, /\.nav:not\(:focus-visible\) a\s*\{[^}]*2px solid/);
     assert.match(notfvAfter, /\.nav:not\(:focus-visible\) a:focus-visible \{ outline: 2px solid/);
-    assert.match(notfvAfter, /main:focus:not\(:focus-visible\) button \{ outline: none; \}/);
+    assert.match(notfvAfter, /main:focus:where\(:not\(:focus-visible\)\) button \{ outline: none; \}/);
     assert.match(notfvAfter, /main:focus-visible button \{ outline: 2px solid/);
     const darkAfter = readFileSync(join(r12Fix, "src/darkmedia.css"), "utf8");
-    assert.match(darkAfter, /\.btn:focus:not\(:focus-visible\)/);
+    assert.match(darkAfter, /\.btn:focus:where\(:not\(:focus-visible\)\)/);
     assert.equal((darkAfter.match(/\.btn:focus-visible/g) || []).length, 2, "Conditional @media :focus-visible must not suppress unconditional fallback insertion");
     const r12Pass2 = applyFloorFixes(r12Fix, { dryRun: false });
     assert.equal(r12Pass2.patchesApplied, 0, "Second pass of fix-floor must be 100% idempotent");
@@ -512,7 +512,7 @@ export function runSelfTest({
     );
     const r14Applied = applyFloorFixes(r14Fix, { dryRun: false });
     assert.match(readFileSync(join(r14Fix, "src/SafeObj.tsx"), "utf8"), /variant === "outline-none"/, "Object map comparisons must remain untouched");
-    assert.match(readFileSync(join(r14Fix, "src/Escaped.css"), "utf8"), /\.md\\:focus\\:outline-none:focus:not\(:focus-visible\)/);
+    assert.match(readFileSync(join(r14Fix, "src/Escaped.css"), "utf8"), /\.md\\:focus\\:outline-none:focus:where\(:not\(:focus-visible\)\)/);
     assert.match(readFileSync(join(r14Fix, "src/Escaped.css"), "utf8"), /\.md\\:focus\\:outline-none:focus-visible \{ outline: 2px solid/);
     assert.match(readFileSync(join(r14Fix, "src/TwTarget.css"), "utf8"), /@apply \*:outline-none \*:focus-visible:ring-2 \*:focus-visible:ring-offset-2\b/);
     assert.equal(readFileSync(join(r14Fix, "src/DoubleFv.css"), "utf8"), ".btn:focus { outline: none; }\n.btn:focus:focus-visible { outline: 2px solid var(--ring); }\n");
@@ -648,7 +648,7 @@ export function runSelfTest({
     const r23FocusPlan = planFloorFixes(r23FocusDir);
     assert.equal(r23FocusPlan.patchesPlanned, 1);
     const r23Patched = r23FocusPlan.files[0].newContent;
-    assert.match(r23Patched, /:focus:not\(:focus-visible\)/);
+    assert.match(r23Patched, /:focus:where\(:not\(:focus-visible\)\)/);
     assert.equal((r23Patched.match(/:focus-visible\s*\{/g) || []).length, 1);
 
     for (const badFixCli of [
@@ -832,7 +832,7 @@ export function runSelfTest({
     assert.equal(r29Plan.manualSkipped[0].line, 1);
     const r29Applied = applyFloorFixes(r29Dir, { dryRun: false });
     const combCssOut = readFileSync(join(r29Dir, "comb.css"), "utf8");
-    assert.match(combCssOut, /\.btn:focus:not\(:focus-visible\) > \.label/, "R29 A2-M6: must scope ancestor :focus before combinator");
+    assert.match(combCssOut, /\.btn:focus:where\(:not\(:focus-visible\)\) > \.label/, "R29 A2-M6: must scope ancestor :focus before combinator");
     assert.match(combCssOut, /\.btn:focus-visible > \.label \{/, "R29 A2-M6: must emit reachable .btn:focus-visible > .label");
     assert.match(readFileSync(join(r29Dir, "Btn.svelte"), "utf8"), /outline-none focus-visible:ring-2/, "R29 A2-H2: Svelte chained modifiers element patched");
     assert.equal(r29Applied.afterFloor, 1, "Only manual inline style='outline: none' in mix.html remains");
@@ -891,7 +891,7 @@ export function runSelfTest({
     const nestedOut = readFileSync(join(r31Dir, "nested-anc.css"), "utf8");
     assert.doesNotMatch(nestedOut, /\.label:focus-visible/, "R31 A2-H2: must NOT insert .label:focus-visible inside .btn:focus");
     assert.match(nestedOut, /\.fv-only:focus-visible \{ \.label \{ outline: 2px solid/, "R31 A2-H2: .fv-only:focus-visible { .label } replaces in place");
-    assert.match(nestedOut, /\.item:focus:not\(:focus-visible\)[\s\S]*\.item:focus-visible \{ outline: 2px solid/, "R31 A2-H2: .card { .item:focus } still patches cleanly");
+    assert.match(nestedOut, /\.item:focus:where\(:not\(:focus-visible\)\)[\s\S]*\.item:focus-visible \{ outline: 2px solid/, "R31 A2-H2: .card { .item:focus } still patches cleanly");
     const r31Pass2 = applyFloorFixes(r31Dir, { dryRun: false });
     assert.equal(readFileSync(join(r31Dir, "nested-anc.css"), "utf8"), nestedOut, "R31 A2-H2: second pass must be idempotent");
     assert.equal(r31Pass2.files.length, 0);
@@ -1360,7 +1360,7 @@ export function runSelfTest({
       const dqAfter = readFileSync(styleDqFile, "utf8");
       assert.match(
         dqAfter,
-        /^export const A = \(\) => <style jsx>\{"[^"\n]*:focus:not\(:focus-visible\)[^"\n]*:focus-visible[^"\n]*"\}<\/style>;\n$/,
+        /^export const A = \(\) => <style jsx>\{"[^"\n]*:focus:where\(:not\(:focus-visible\)\)[^"\n]*:focus-visible[^"\n]*"\}<\/style>;\n$/,
         `R61 #1: quoted <style jsx> must not inject raw newline into string literal: ${dqAfter}`
       );
 
@@ -1655,7 +1655,7 @@ export function runSelfTest({
       assert.equal(r69ChipRes.beforeFloor, 1);
       assert.equal(r69ChipRes.afterFloor, 0);
       assert.equal(r69ChipRes.patchesApplied, 1);
-      assert.equal(readFileSync(r69ChipCss, "utf8"), ".chip:focus:not(:focus-visible) { outline: none; }\n");
+      assert.equal(readFileSync(r69ChipCss, "utf8"), ".chip:focus:where(:not(:focus-visible)) { outline: none; }\n");
 
       // Round 71 (#1 single-line JS string newline safety across conditional/logical/parenthesized/template/dangerouslySetInnerHTML <style>):
       const r71Dir = join(scratch, "r71-js-string-fv");
@@ -2084,7 +2084,7 @@ export function runSelfTest({
       assert.equal(r91MultiNotRes.beforeFloor, 1);
       assert.equal(r91MultiNotRes.afterFloor, 0);
       const r91MultiNotOut = readFileSync(r91MultiNotCss, "utf8");
-      assert.ok(r91MultiNotOut.includes(".btn:not(:focus), .btn:focus:not(:focus-visible) { outline: none; }"), r91MultiNotOut);
+      assert.ok(r91MultiNotOut.includes(".btn:not(:focus), .btn:focus:where(:not(:focus-visible)) { outline: none; }"), r91MultiNotOut);
       assert.ok(r91MultiNotOut.includes(".btn:focus-visible"), r91MultiNotOut);
 
       const r91DataFvTw = join(r72Dir, "r91-data-fv.tsx");
@@ -2263,7 +2263,7 @@ export function runSelfTest({
         assert.equal(pass1.afterFloor, expAfter, `R101 A3-H1 (${label}) pass1 afterFloor: ${JSON.stringify(pass1)}`);
         if (fname === "r101-is-rewrite-only.css") {
           const patchedTxt = readFileSync(r101Css, "utf8");
-          assert.match(patchedTxt, /\.btn:focus:not\(:focus-visible\)/);
+          assert.match(patchedTxt, /\.btn:focus:where\(:not\(:focus-visible\)\)/);
           assert.doesNotMatch(patchedTxt, /\.btn:focus-visible\s*\{/);
         }
         const pass2 = applyFloorFixes(r101Css, { dryRun: false });
@@ -2787,7 +2787,7 @@ export function runSelfTest({
       assert.equal(case1Res.beforeFloor, 1, `R147 case1 beforeFloor=1: ${JSON.stringify(case1Res)}`);
       assert.equal(case1Res.afterFloor, 0, `R147 case1 afterFloor=0: ${JSON.stringify(case1Res)}`);
       const case1After = readFileSync(case1File, "utf8");
-      assert.match(case1After, /button:focus:not\(:focus-visible\)/);
+      assert.match(case1After, /button:focus:where\(:not\(:focus-visible\)\)/);
       assert.equal((case1After.match(/button:focus-visible\s*\{/g) || []).length, 1, "R147 case1 must reuse existing unscoped :focus-visible without duplicating");
 
       const case2File = join(r147Dir, "Case2.vue");
@@ -2929,7 +2929,7 @@ export function runSelfTest({
       const isoJsxRes = applyFloorFixes(isoJsxFile, { dryRun: false, dsCss: false });
       assert.equal(isoJsxRes.beforeFloor, 1, `R160 sibling <style jsx> must not mask outline:none: ${JSON.stringify(isoJsxRes)}`);
       assert.equal(isoJsxRes.afterFloor, 0);
-      assert.match(readFileSync(isoJsxFile, "utf8"), /\.btn:focus:not\(:focus-visible\)/);
+      assert.match(readFileSync(isoJsxFile, "utf8"), /\.btn:focus:where\(:not\(:focus-visible\)\)/);
 
       const escJsxFile = join(r160Dir, "EscJsx.tsx");
       writeFileSync(
@@ -3023,7 +3023,7 @@ export function runSelfTest({
       assert.equal(fullRes.afterFloor, 4, `Only protected locked.tsx and the hover: classes should remain: ${JSON.stringify(fullRes)}`);
       const btnAfter = readFileSync(btnTsx, "utf8");
       assert.ok(btnAfter.includes(" hover:bg-surface hover:text-foreground") && btnAfter.includes('active && "hover:bg-surface"'), btnAfter);
-      assert.ok(btnAfter.includes("focus-visible:ring-2 focus:ring-offset-2"), btnAfter);
+      assert.ok(btnAfter.includes("focus-visible:ring-2 focus-visible:ring-offset-2"), btnAfter);
       assert.ok(btnAfter.includes("focus-visible:outline-none focus:ring-2"), "focus-visible: sibling must NOT rewrite paired focus:ring-2");
 
       const cssAfter = readFileSync(styleCss, "utf8");
@@ -3216,7 +3216,7 @@ export function runSelfTest({
         hoverOut,
         /\.cta:hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\), \.cta:focus-visible, \.cta:disabled:hover, \.cta:hover:not\(:disabled\), \.cta:hover:not\(\[aria-disabled="true"\]\), \.cta-note:not\(:hover\)/
       );
-      assert.match(hoverOut, /\.btn-combo:focus:not\(:focus-visible\):hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\)\s*\{/);
+      assert.match(hoverOut, /\.btn-combo:focus:where\(:not\(:focus-visible\)\):hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\)\s*\{/);
       assert.match(hoverOut, /\.btn-combo:focus-visible:hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\)\s*\{/);
       assert.match(hoverOut, /\.btn:disabled\s*\{\s*cursor:\s*default;\s*\}/);
       const hoverRes2 = applyFloorFixes(hoverCss, { dryRun: false, dsCss: false });
@@ -3879,16 +3879,18 @@ export function runSelfTest({
     const base = { "src/a.css": ":root { --e: #aa0055; }\n.e { color: #aa0055; }\n" };
     const own = {
       "src/a.css.dsaf.bak": ":root { --e: #000; }\n",
-      "dsaf.sarif": '{ "message": "--e" }',
-      "report.json": '{ "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "message": "--e" }',
+      "dsaf.sarif": '{ "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0", "runs": [{ "message": "--e" }] }',
+      "report.json": '{ "$schema": "https://json.schemastore.org/sarif-2.1.0.json", "runs": [{ "message": "--e" }] }',
       "tokens-report.json": '{ "schema": "dsaf-tokens/2", "message": "--e" }',
-      "out/report.html": '<!doctype html>\n<meta name="generator" content="dsaf 1" />\n--e',
       "preview.html": '<!doctype html>\n<html lang="en" data-uxs-ambition="L3">\n<style>:root { --e: #000; --uxs-accent: #aa0055; }</style>',
       "scripts/check-design-discipline.mjs": readFileSync(generateGuardrails({ outDir: join(scratch, "r14-42-guardrails"), targetDir: scratch }).find((f) => /check-design-discipline/.test(f)), "utf8"),
     };
     const { after, reasons } = applyTo("r14-42", { ...base, ...own }, colors);
     assert.match(after["src/a.css"], /color: var\(--e\)/, `R14-tokens-42: ${reasons}`);
-    assert.deepEqual(applyTo("r14-42", { ...base, "tokens-report.json": '{ "message": "--e" }' }, colors).after["src/a.css"], base["src/a.css"], "R14-tokens-42: a file of the project");
+    // tests/api/run.mjs writes every report. The marker of one alone hides no use.
+    for (const more of [{ "tokens-report.json": '{ "message": "--e" }' }, { "out/report.html": '<!doctype html>\n<meta name="generator" content="dsaf 1" />\n<style>.x { --e: #000; }</style>' }]) {
+      assert.deepEqual(applyTo("r14-42", { ...base, ...more }, colors).after["src/a.css"], base["src/a.css"], "R14-tokens-42: a file of the project");
+    }
   });
 
   section("r14-tokens-43", () => {
@@ -3960,7 +3962,7 @@ export function runSelfTest({
       }
     }
     const both = applyTo("r14-46", { "s.css": ".btn:hover, .btn:focus { outline: 0 }\n.btn:disabled { opacity: .5 }\n" }, { profile: "strict" });
-    assert.equal(both.after["s.css"], `.btn:hover${GUARD}, .btn:focus:not(:focus-visible) { outline: 0 }\n.btn:hover${GUARD}:focus-visible, .btn:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }\n.btn:disabled { opacity: .5 }\n`, "R14-tokens-46: hover guard and focus ring on one list");
+    assert.equal(both.after["s.css"], `.btn:hover${GUARD}, .btn:focus:where(:not(:focus-visible)) { outline: 0 }\n.btn:hover${GUARD}:focus-visible, .btn:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }\n.btn:disabled { opacity: .5 }\n`, "R14-tokens-46: hover guard and focus ring on one list");
     // The same for the classes of an element.
     const classes = { "no-outline-none-naked": "outline-none", "no-hover-on-disabled": "hover:bg-blue-500", "disabled-cursor": "disabled:cursor-pointer", "focus-outline-keyboard-only": "focus:ring-2" };
     const twNames = Object.keys(classes);
@@ -3991,6 +3993,7 @@ export function runSelfTest({
     for (const [edits, ok, what] of [
       [[at("color: red", "color: var(--x)")], true, "a color"],
       [[at(".a:hover, .b:focus", `.a:hover${GUARD}, .b:focus:not(:focus-visible)`)], true, "the DSAF forms"],
+      [[at(".a:hover, .b:focus", `.a:hover${GUARD}, .b:focus:where(:not(:focus-visible))`)], true, "the DSAF forms"],
       [[at(".a:hover, .b:focus", `.a:hover${GUARD} .b:focus`)], false, "a lost comma"],
       [[at(".a:hover, .b:focus", ".b:focus")], false, "a lost branch"],
       [[{ start: end, end, replacement: `\n.a:hover:focus-visible, .b:focus-visible${ring}` }], true, "a ring"],
@@ -4201,11 +4204,11 @@ export function runSelfTest({
     const ring = (sel) => `\n${sel} { outline: 2px solid currentColor; outline-offset: 2px; }`;
     const root = ":root{--b:#0055cc;--t:tomato}";
     const css = [
-      ["no-outline-none-naked", ".x:focus{outline:none}", `.x:focus:not(:focus-visible){outline:none}${ring(".x:focus-visible")}`],
-      ["no-outline-none-naked", ".x:FOCUS{OUTLINE:NONE}", `.x:focus:not(:focus-visible){OUTLINE:NONE}${ring(".x:focus-visible")}`],
-      ["no-outline-none-naked", ".x:Focus\n,\n.y:focus\n{\n outline : 0\n}", `.x:focus:not(:focus-visible), .y:focus:not(:focus-visible)\n{\n outline : 0\n}${ring(".x:focus-visible, .y:focus-visible")}`],
-      ["no-outline-none-naked", ".x:HOVER:FOCUS{outline:none}", `.x:HOVER:focus:not(:focus-visible){outline:none}${ring(".x:HOVER:focus-visible")}`],
-      ["no-outline-none-naked", "BUTTON:focus/* c */{outline:/* c */none}", `BUTTON:focus:not(:focus-visible)/* c */{outline:/* c */none}${ring("BUTTON:focus-visible")}`],
+      ["no-outline-none-naked", ".x:focus{outline:none}", `.x:focus:where(:not(:focus-visible)){outline:none}${ring(".x:focus-visible")}`],
+      ["no-outline-none-naked", ".x:FOCUS{OUTLINE:NONE}", `.x:focus:where(:not(:focus-visible)){OUTLINE:NONE}${ring(".x:focus-visible")}`],
+      ["no-outline-none-naked", ".x:Focus\n,\n.y:focus\n{\n outline : 0\n}", `.x:focus:where(:not(:focus-visible)), .y:focus:where(:not(:focus-visible))\n{\n outline : 0\n}${ring(".x:focus-visible, .y:focus-visible")}`],
+      ["no-outline-none-naked", ".x:HOVER:FOCUS{outline:none}", `.x:HOVER:focus:where(:not(:focus-visible)){outline:none}${ring(".x:HOVER:focus-visible")}`],
+      ["no-outline-none-naked", "BUTTON:focus/* c */{outline:/* c */none}", `BUTTON:focus:where(:not(:focus-visible))/* c */{outline:/* c */none}${ring("BUTTON:focus-visible")}`],
       ["no-outline-none-naked", ".x:FOCUS-VISIBLE{outline:none}", ".x:FOCUS-VISIBLE{outline: 2px solid currentColor; outline-offset: 2px;}"],
       ["no-outline-none-naked", ".X{Outline:None}", `.X{Outline:None}${ring(".X:focus-visible")}`],
       ["no-hover-on-disabled", "BUTTON:HOVER{background:#eee}BUTTON:DISABLED{opacity:.5}", `BUTTON:HOVER${GUARD}{background:#eee}BUTTON:DISABLED{opacity:.5}`],
@@ -4264,14 +4267,14 @@ export function runSelfTest({
     const bundle = `:root{--b:#0055cc}${Array.from({ length: 2000 }, (_, i) => `.a${i}{padding:${i}px;color:#0055cc;margin:1px 2px 3px 4px}`).join("")}${Array.from({ length: 6 }, (_, i) => `.f${i}:focus{outline:none}`).join("")}`;
     assert.ok(bundle.length > 100_000);
     const min = applyTo("r14-53", { "a.css": bundle }, { profile: "strict" }).after["a.css"];
-    assert.ok(min.includes(".f0:focus:not(:focus-visible){outline:none} .f0:focus-visible { outline: 2px") && !min.includes("\n") && !min.includes("var(--b)"), "R14-tokens-53: a bundle stays one line");
+    assert.ok(min.includes(".f0:focus:where(:not(:focus-visible)){outline:none} .f0:focus-visible { outline: 2px") && !min.includes("\n") && !min.includes("var(--b)"), "R14-tokens-53: a bundle stays one line");
   });
 
   // `<!--` before the first rule of a <style> is not a part of its selector.
   section("r14-tokens-55", () => {
     const { after } = applyTo("r14-55", { "a.html": "<style><!--\n.btn{outline:none}\n--></style>\n", "b.css": "<!-- -->\n.c:focus{outline:none}\n" }, { rules: ["no-outline-none-naked"] });
     assert.equal(after["a.html"], "<style><!--\n.btn{outline:none}\n.btn:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }\n--></style>\n", "R14-tokens-55");
-    assert.equal(after["b.css"], "<!-- -->\n.c:focus:not(:focus-visible){outline:none}\n.c:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }\n", "R14-tokens-55");
+    assert.equal(after["b.css"], "<!-- -->\n.c:focus:where(:not(:focus-visible)){outline:none}\n.c:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }\n", "R14-tokens-55");
   });
 
   // A token that is defined only under a condition, in any language, may not be there.
@@ -4530,6 +4533,87 @@ export function runSelfTest({
       assert.equal(after["a.html"], markup, "R14-tokens-74");
       assert.ok(reasons.length === 1 && advice.test(reasons[0]), `R14-tokens-74: ${reasons}`);
       assert.equal(RULE_METADATA[`dsaf/${rule}`].fixable, false, "R14-tokens-74: the check hint does not count it");
+    }
+  });
+
+  section("r14-tokens-76", () => {
+    // R14-tokens-76: the ring that the fix writes must not replace a focus style that the element shows today.
+    const ring = " { outline: 2px solid currentColor; outline-offset: 2px; }";
+    const lime = "button:focus-visible { outline: 3px solid lime; }\n";
+    const none = ".btn { outline: none; }\n";
+    for (const css of [
+      lime + none,
+      none + lime,
+      `main :focus-visible { outline: 3px solid lime; }\n${none}`,
+      `button:focus { outline: 3px solid lime; }\n${none}`,
+      `@layer a {\n${lime}${none}}\n`,
+      `@media (min-width: 1px) { ${lime} }\n${none}`,
+      `button:is(:focus-visible) { outline: 3px solid lime; }\n${none}`,
+      `button:focus-visible { box-shadow: 0 0 0 3px lime; }\n${none}`,
+      "button:focus-visible { box-shadow: 0 0 0 3px lime; }\n.btn:focus-visible { outline: none; }\n",
+    ]) {
+      const { after, reasons } = applyTo("r14-76", { "a.css": css }, { rules: ["no-outline-none-naked"] });
+      assert.equal(after["a.css"], css, "R14-tokens-76");
+      assert.ok(reasons.length === 1 && /another rule has a focus style that may be for the same element/.test(reasons[0]), `R14-tokens-76: ${css}: ${reasons}`);
+    }
+    for (const [css, selector] of [
+      [`.btn.primary:focus { outline: 3px solid red; }\n${none}`, ".btn"], // stays on top of the new ring
+      [`button:focus-visible { outline: 3px solid lime !important; }\n${none}`, ".btn"],
+      ["a:focus-visible { outline: 3px solid lime; }\nbutton { outline: none; }\n", "button"],
+      [`.link:focus-visible { outline: 3px solid lime; }\n${none}`, ".btn"],
+      [`${lime}.btn.big { outline: none; }\n`, ".btn.big"], // the reset hides the other ring
+    ]) {
+      const { after } = applyTo("r14-76", { "a.css": css }, { rules: ["no-outline-none-naked"] });
+      assert.ok(after["a.css"].includes(`${selector}:focus-visible${ring}`), `R14-tokens-76: ${after["a.css"]}`);
+    }
+    // The rewritten reset stays as specific as it was: the outline of `main .btn:focus` still shows on a click.
+    const dotted = "main .btn:focus { outline: 3px dotted red; }\n";
+    const { after } = applyTo("r14-76", { "a.css": `${dotted}.btn:focus { outline: none; }\n` }, { rules: ["no-outline-none-naked"] });
+    assert.equal(after["a.css"], `${dotted}.btn:focus:where(:not(:focus-visible)) { outline: none; }\n.btn:focus-visible${ring}\n`, "R14-tokens-76: :where() adds nothing");
+    for (const form of [":focus:not(:focus-visible)", ":focus:where(:not(:focus-visible))"]) {
+      assert.deepEqual(scanUiContent(`.btn${form} { outline: none; }`, "a.css", { tier: "all" }).active, [], `R14-tokens-76: ${form}`);
+    }
+  });
+
+  section("r14-tokens-77", () => {
+    // R14-tokens-77: braces in a value are no rule nested in the hover rule.
+    const base = ".btn:disabled { opacity: .5; }\n";
+    const page = (css) => `<style>\n${base}${css}\n</style>\n`;
+    for (const [file, css, isEdited] of [
+      ["a.html", "color: {{ c }};", true],
+      ["a.html", "color: {{ c }}", true],
+      ["a.html", "{{ css }}", true],
+      ["a.html", "{{{ css }}} color: red;", true],
+      ["a.html", "{% if x %} color: red; {% endif %}", true],
+      ["a.html", "color: {% block c %}red{% endblock %};", true],
+      ["a.vue", "color: v-bind(c);", true],
+      ["a.scss", "color: #{$c};", true],
+      ["a.scss", "#{$p}-color: red;", true],
+      ["a.jsx", "color: ${c};", true],
+      ["a.css", "--x: { a: b }; color: red;", true],
+      ["a.scss", ".tip-#{$c} { color: red; }", false],
+      ["a.html", ".tip { color: {{ c }}; }", false],
+      ["a.html", "{% if x %} .tip { color: red; } {% endif %}", false],
+    ]) {
+      const rule = `.btn:hover { ${css} }`;
+      const text = file.endsWith(".jsx") ? `export const A = () => <style>{\`${base}${rule}\`}</style>;\n` : /ss$/.test(file) ? base + rule : page(rule);
+      const { after, reasons } = applyTo("r14-77", { [file]: text }, { rules: ["no-hover-on-disabled"] });
+      assert.equal(after[file], isEdited ? text.replace(".btn:hover", `.btn:hover${GUARD}`) : text, `R14-tokens-77: ${file} ${css}: ${reasons}`);
+    }
+  });
+
+  section("r14-tokens-78", () => {
+    // R14-tokens-78: the offset and inset of a ring move with it, also from another line; without a ring they stay.
+    const rules = { rules: ["focus-outline-keyboard-only"] };
+    for (const [from, to] of [
+      ["focus:ring-2 focus:ring-offset-2 focus:ring-offset-white focus:ring-inset", "focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-white focus-visible:ring-inset"],
+      ["dark:focus:ring-offset-black\n  focus:ring-inset\n  focus:ring-2", "dark:focus-visible:ring-offset-black\n  focus-visible:ring-inset\n  focus-visible:ring-2"],
+      ["group-focus:ring-offset-2 focus:ring-2", "group-focus:ring-offset-2 focus-visible:ring-2"],
+      ["focus:ring-offset-2 ring-1", "focus:ring-offset-2 ring-1"],
+    ]) {
+      const files = { "a.html": `<button class="${from}">x</button>\n`, "b.css": `.b {\n  @apply ${from};\n}\n` };
+      const { after } = applyTo("r14-78", files, rules);
+      assert.deepEqual(after, { "a.html": files["a.html"].replace(from, to), "b.css": files["b.css"].replace(from, to) }, "R14-tokens-78");
     }
   });
 

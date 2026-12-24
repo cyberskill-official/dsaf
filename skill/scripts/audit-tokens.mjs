@@ -15,7 +15,7 @@ import { extractTwArbitraryBracket as sharedExtractTwArbitraryBracket, scanTwHas
 import { COLOR_PROPERTIES, findBalancedCssParenEnd, LIBRARY_VAR_RE, replaceCssVarCallsWithTokenMarker } from "./lib/css-core.mjs";
 import { deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
 import { colorKit } from "./lib/color-kit.mjs";
-import { contrastPairTest, isPageFill, nameWords } from "./lib/contrast-pairs.mjs";
+import { contrastPairTest } from "./lib/contrast-pairs.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import {
   cvdIndistinctMessage,
@@ -1028,7 +1028,7 @@ const splitCamelDtcg = (str) =>
 const DTCG_ON_ROLE_RE =
   /(?:^|[._-])on[-_]([a-z0-9-]+?)(?:\.|$)|(?:^|[._-])on(primary|secondary|accent|brand|danger|error|warning|success|info|surface|background|bg|card|panel|inverse|dark|light)(?:\.|$)/;
 const DTCG_LEAF_MODE_PARENT_RE =
-  /(?:^|[._-])(?:bg|background|surface|canvas|card|panel|text|fg|foreground|ink|border|stroke|outline|ring|divider|shadow|icon|theme|mode)(?:\d+)?(?:$|[._-])/;
+  /(?:^|[._-])(?:bg|background|surface|canvas|card|panel|layer|text|fg|foreground|ink|title|heading|subtitle|caption|copy|body[._-]colou?r|border|stroke|outline|ring|divider|shadow|icon|theme|mode)(?:\d+)?(?:$|[._-])/;
 
 function findThemeModeSegIndex(tok, byPath) {
   if (!tok || !tok.path) return -1;
@@ -4429,8 +4429,8 @@ export function analyzeDtcgModesAndContrast(source) {
   const modeCounts = new Map();
   let contrastPairEvals = 0;
   // Names that say that they are used together; any other pair is still measured, but marked `possible`: it never counts as a failure.
-  const pairTests = new Map([...resolvedByMode].map(([mode, colors]) => [mode, contrastPairTest(colors.map(stripModePath))]));
-  const isUsedPair = (fg, bg) => pairTests.get(fg.mode).reason(stripModePath(fg), stripModePath(bg)) !== null;
+  const pairTests = new Map([...resolvedByMode].map(([mode, colors]) => [mode, contrastPairTest(colors)]));
+  const isUsedPair = (fg, bg) => pairTests.get(fg.mode).pair(fg, bg) === "yes";
   const addPair = (fg, bg, evidence) => {
     const mCount = modeCounts.get(fg.mode) || 0;
     if (mCount >= 5000) return;
@@ -4469,7 +4469,9 @@ export function analyzeDtcgModesAndContrast(source) {
   const isPossiblePair = (fg, bg) => {
     const [fgName, bgName] = [fg, bg].map((c) => splitCamel(c.path));
     if (isFgPath(bg.path) || !bgRe.test(bgName) || numericScaleStepRe.test(fgName) || numericScaleStepRe.test(bgName)) return false;
-    if ([fg, bg].some((c) => pairTests.get(fg.mode).isTaken(stripModePath(c)))) return false;
+    const test = pairTests.get(fg.mode);
+    if (test.pair(fg, bg) === "next") return true;
+    if (test.isTaken(fg) || test.isTaken(bg)) return false;
     const [fgComp, bgComp] = [fg, bg].map((c) => extractCompSlug(stripModePath(c)));
     if (fgComp && bgComp && fgComp !== bgComp) return false;
     const onM = onRoleRe.exec(fgName);
@@ -4483,7 +4485,7 @@ export function analyzeDtcgModesAndContrast(source) {
     if (isSkeletonPath(fgNormPath) || isSyntaxPunctuationPath(fgNormPath)) continue;
     if (/(?:^|[._-])(?:disabled|inactive|transparent)(?:$|[._-])/.test(fgNormPath)) continue;
     const isText = isFgPath(fg.path);
-    if (!isText && !pairTests.get(fg.mode).isText(stripModePath(fg))) continue;
+    if (!isText && !pairTests.get(fg.mode).isText(fg)) continue;
     for (const bg of resolvedByMode.get(fg.mode) || []) {
       if (++contrastPairEvals > MAX_CONTRAST_PAIRS) break outerFgLoop;
       if (fg.path === bg.path || (bg.alpha ?? 1) < 1 || primitiveNamespaceRe.test(bg.path) || isNonFillPath(bg.path)) continue;
@@ -4493,15 +4495,20 @@ export function analyzeDtcgModesAndContrast(source) {
     }
   }
 
-  // Declared pairs count whatever the names say. The declaration may sit on the text or on the surface token.
+  // Declared pairs count whatever the names say. The declaration may sit on the text or on the surface token: the table
+  // says which one is the text, else a surface by name is the fill, else the declaring token is the text.
+  const isSurfaceName = (c) => !isFgPath(c.path) && bgRe.test(splitCamel(c.path));
   for (const tok of tokens) {
     for (const target of declaredContrastTargets(tok)) {
       for (const list of resolvedByMode.values()) {
         const [own, other] = [tok.path, target].map((p) => list.find((c) => c.path === p) ?? list.find((c) => c.roleBasePath === p));
         if (!own || !other || own === other) continue;
-        const [fg, bg] = isFgPath(other.path) && !isFgPath(own.path) ? [other, own] : [own, other];
-        if ((bg.alpha ?? 1) < 1) continue;
-        const pair = asPair(fg.mode, fg, bg, contrastRatio(blendOver(fg.rgb, fg.alpha, bg.rgb), bg.rgb), true);
+        const test = pairTests.get(own.mode);
+        const isOwnFill = !test.pair(own, other) && (test.pair(other, own) || (isSurfaceName(own) && !isSurfaceName(other)) || (test.isText(other) && !test.isText(own)));
+        const [fg, bg] = isOwnFill ? [other, own] : [own, other];
+        // Under a transparent surface is the page.
+        const bgRgb = (bg.alpha ?? 1) < 1 ? blendOver(bg.rgb, bg.alpha, list.find((c) => (c.alpha ?? 1) >= 1 && test.isPageFill(c))?.rgb ?? (own.mode === "dark" ? [15, 23, 42] : [255, 255, 255])) : bg.rgb;
+        const pair = asPair(fg.mode, fg, bg, contrastRatio(blendOver(fg.rgb, fg.alpha, bgRgb), bgRgb), true);
         const at = pairs.findIndex((p) => p.mode === pair.mode && p.fg === pair.fg && p.bg === pair.bg);
         if (at === -1) pairs.push(pair);
         else pairs[at] = pair;
@@ -4618,7 +4625,7 @@ export function analyzeDtcgModesAndContrast(source) {
     const synBaseTargets =
       codeSurfaceTargets.length > 0
         ? codeSurfaceTargets
-        : pageSurfaceTargets.filter((c) => isPageFill(nameWords(stripModePath(c))));
+        : pageSurfaceTargets.filter(pairTests.get(modeName).isPageFill);
     for (const syn of nonPrimList) {
       const synNorm = splitCamel(syn.path);
       if (!isSyntaxPunctuationPath(synNorm) || (syn.alpha ?? 1) <= 0) continue;

@@ -2332,6 +2332,41 @@ See [Tokens](tokens-guide.md#semantic-roles) and [Missing](tokens-guide.md#nope)
       assert.equal(s1220Invalid.some((f) => f.path === "colors.good.value"), false, "S12-20 control: valid flow map color must pass");
     }
 
+    {
+      // R14-tokens-79: what the dark palette does not set stays as it is in light, in the role pairs and in the components.
+      const contrastOf = (markdown, name) => {
+        const file = join(scratch, `r14-79-${name}-DESIGN.md`);
+        writeFileSync(file, markdown);
+        const audit = auditDesignMd(file, { specOnly: true });
+        return { file, fails: audit.findings.filter((f) => f.ruleId === "dsaf/design-md-contrast-fail").map((f) => /contrast fail \(\w+\): .*?= [\d.]+:1/.exec(f.message)[0].slice(14)) };
+      };
+      const light = '---\ncolors:\n  primary: "#0055cc"\n  on-primary: "#ffffff"\n  ink: "#111827"\n  canvas: "#ffffff"\n';
+      const dark = '  dark:\n    ink: "#f9fafb"\n    canvas: "#111827"\n    primary: "#88bbff"\n';
+      const inherited = contrastOf(`${light}${dark}---\n# A\n`, "dark");
+      assert.deepEqual(inherited.fails, ["(dark): 'on-primary' (#ffffff) on 'dark.primary' (#88bbff) = 1.98:1"], "R14-tokens-79: an inherited text");
+      assert.deepEqual(contrastOf(`${light}${dark}    on-primary: "#111827"\n---\n# A\n`, "own").fails, [], "R14-tokens-79: its own dark text");
+      const component = 'components:\n  cta:\n    textColor: "{colors.label}"\n    backgroundColor: "{colors.brand}"\n';
+      const brand = (more) => `---\ncolors:\n  brand: "#0055cc"\n  label: "#ffffff"\n  dark:\n    brand: "#88bbff"\n${more}${component}---\n# A\n`;
+      assert.equal(contrastOf(brand(""), "component").fails.length, 1, "R14-tokens-79: a component in dark mode");
+      assert.match(contrastOf(brand(""), "component").fails[0], /^\(dark\): component 'cta'.* = 1\.98:1$/, "R14-tokens-79");
+      assert.deepEqual(contrastOf(brand('    label: "#111827"\n'), "component-own").fails, [], "R14-tokens-79");
+      const base = contrastOf(`${light}---\n# A\n`, "base");
+      assert.equal(diffDesignMd(base.file, inherited.file).regression, true, "R14-tokens-79: the diff sees it");
+
+      // R14-tokens-80: a "Dark" column of a Markdown table is the dark mode.
+      const table = (head, rows) => `# A\n\n## Color palette\n\n${[head, head.replace(/[^|]+/g, "---"), ...rows].join("\n")}\n`;
+      const rows = ["| Ink | #111827 | #333333 |", "| Canvas | `#ffffff` | `#111827` |"];
+      const read = contrastOf(table("| Role | Light | Dark |", rows), "table");
+      assert.deepEqual(read.fails, ["(dark): 'dark.ink' (#333333) on 'dark.canvas' (#111827) = 1.4:1"], "R14-tokens-80");
+      assert.match(exportDesignMd(read.file, "css"), /:root \{\n {2}--color-ink: #111827;\n {2}--color-canvas: #ffffff;\n\}\n\n[^{]*dark[^{]*\{\n {2}--color-ink: #333333;\n {2}--color-canvas: #111827;\n\}/, "R14-tokens-80: both exported");
+      const parityOf = (file) => auditDesignMd(file, {}).findings.some((f) => /Missing Light\/Dark/.test(f.message));
+      assert.equal(parityOf(read.file), false, "R14-tokens-80: the file has a dark mode");
+      const swapped = contrastOf(table("| Token | **Dark mode** | Light mode | Use |", ["| Ink | #f9fafb | #111827 | on #000000 |", "| Canvas | #111827 | #ffffff | |"]), "swapped");
+      assert.deepEqual(parseDesignMd(readDesignMdBounded(swapped.file)).colors, { dark: { ink: "#f9fafb", canvas: "#111827" }, ink: "#111827", canvas: "#ffffff" }, "R14-tokens-80: any order");
+      const plain = contrastOf(table("| Role | Hex | Use |", ["| Ink | #111827 | Dark |", "| Canvas | #ffffff | #333333 |"]), "plain");
+      assert.deepEqual(parseDesignMd(readDesignMdBounded(plain.file)).colors, { ink: "#111827", canvas: "#ffffff" }, "R14-tokens-80: no such column");
+    }
+
     console.log(`DESIGN_MD_SELF_TEST_PASSED (v${DESIGN_MD_VERSION} Schema A+B + interleaved YAML + MD3 + external-refs + export + diff)`);
     return 0;
   } finally {

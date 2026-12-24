@@ -1,32 +1,98 @@
 /**
- * Which token names are a contrast pair (skill/scripts/lib/contrast-pairs.mjs). `docsTable()` is the two tables of
+ * Which token names are a contrast pair (skill/scripts/lib/contrast-pairs.mjs). `docsTables()` is the two tables of
  * docs/design-system-auditing.md, made from the code, and run.mjs compares the texts. `node tests/rules/contrast-pairs.mjs`
- * prints them. `PUBLISHED` has names and values of the published tokens of known systems (light mode, a selection for the
+ * prints them. `wrongPairs()` makes names from every row. `PUBLISHED` has names and values of the published tokens of known systems (light mode, a selection for the
  * large ones), with the pairs that the system draws. `failing` are the pairs that are below 4.5:1 as published.
  */
 import * as data from "../../skill/scripts/lib/contrast-pairs.mjs";
 import { analyzeDtcgModesAndContrast } from "../../skill/scripts/audit-tokens.mjs";
 
 const code = (names) => names.map((n) => `\`${n}\``).join(", ");
+const note = ({ next, when, only, except, no, possible, from }) =>
+  [no && "**No pair**", possible && "**Possible pair** for a text without a fill of its own", from, next && `without such a fill also ${code(next)}`, when && `only in a file with ${code(when)}`, only && `X ends in ${code(only)}`, except && "X is no word for a look or rank"].filter(Boolean).join("; ");
 export const docsTables = () => [
   [
-    "| Words | Used for |",
-    "|---|---|",
-    ...data.TEXT_ROLES.map(({ words, bare, role, from }) => `| ${code(words)} | A text, on a fill ${bare && role ? "with or without a fill word" : bare ? "without a fill word" : "with a fill word"}. ${from} |`),
-    `| ${code(data.FILL_ROLES)} | A fill |`,
-    `| ${code(data.NORMAL_WORDS)} | The normal state, left out |`,
-    `| ${code(data.STATE_WORDS)} | States |`,
-    `| ${code(data.IGNORED_WORDS)} | Left out |`,
-    `| ${code([...data.TEXT_LOOKS, ...data.TEXT_RANKS])} | Alone after \`text\` or \`fg\`: how the text looks or ranks, not its fill |`,
-    `| ${code(data.PAGE_TEXT.names)}; ${code(data.PAGE_TEXT.nouns)}, alone or with ${code(data.PAGE_TEXT.words)} | Page text |`,
-    `| ${code(data.PAGE_FILL.nouns)}, alone or with ${code(data.PAGE_FILL.words)} | Page surface |`,
+    "| Text | Fill | Known from, conditions |",
+    "|---|---|---|",
+    ...data.PAIR_ROWS.map((row) => `| ${code(row.text)} | ${code(row.fill)} | ${note(row)} |`),
+    `| ${code(data.PAGE_TEXT)} | ${code(data.PAGE_FILL)} | Page text on the page and its plain surfaces |`,
   ].join("\n"),
   [
-    "| System | Text | Fill | |",
-    "|---|---|---|---|",
-    ...[[data.SYSTEM_PAIRS, "a pair"], [data.SYSTEM_NO_PAIRS, "no pair"]].flatMap(([rows, kind]) => rows.map(({ system, text, fill }) => `| ${system} | ${code(text)} | ${code(fill)} | ${kind} |`)),
+    "| Words | |",
+    "|---|---|",
+    ...Object.entries(data.SETS).map(([set, words]) => `| ${code(words)} | \`${set}\` in the table above |`),
+    `| ${code(data.LOOKS)}, a shade such as \`900\` | Looks and ranks: alone after \`text\` they do not name a fill |`,
+    `| ${code(data.STATE_WORDS)} | States |`,
+    `| ${code(data.NORMAL_WORDS)} | The normal state, left out after another word |`,
+    `| ${code(data.IGNORED_WORDS)} | Left out |`,
+    `| ${code(data.COMPONENT_WORDS)} | Components: never left out as the prefix of a file |`,
   ].join("\n"),
 ];
+
+/** Names made from a pattern, one for each word of its sets, with X and Y filled in. */
+const namesOf = (pattern, X, Y) => {
+  const parts = pattern.split("-");
+  const count = Math.max(...parts.map((p) => data.SETS[p]?.length ?? 1));
+  return Array.from({ length: count }, (_, i) => parts.map((p) => (p === "X" ? X : p === "Y" ? Y : data.SETS[p]?.[i % data.SETS[p].length] ?? p)).join("-"));
+};
+const SPELLINGS = {
+  dashed: (n) => [n],
+  nested: (n) => [n.replaceAll("-", ".")],
+  camelCase: (n) => [n.replace(/-(\w)/g, (_, c) => c.toUpperCase())],
+  group: (n) => [`color.${n}`],
+  prefix: (n) => [`acme-${n}`],
+  "mode last": (n) => [`${n}.light`, `${n}.dark`],
+  "mode first": (n) => [`light.${n}`, `dark.${n}`],
+};
+// Only after such a word "light" and "dark" at the end are modes and no shades.
+const ROLE_RE = new RegExp(`(?:^|-)(?:${[...data.SETS.TEXT, ...data.SETS.NOUN, ...data.SETS.SURFACE, "card", "panel", "layer", "body-color"].join("|")})(?:-|$)`);
+const gates = (names, spelling) => {
+  const colors = names.flatMap(SPELLINGS[spelling]).map((path) => ({ path, value: "#777777", type: "color" }));
+  const [text, fill] = names.map((n) => SPELLINGS[spelling](n));
+  return analyzeDtcgModesAndContrast(colors).contrast.failingPairs.some((p) => text.includes(p.fg) && fill.includes(p.bg));
+};
+/** Every row with made-up names, in every spelling and state: the cases with a wrong answer. */
+export function wrongPairs() {
+  const wrong = [];
+  let count = 0;
+  const [texts, fills] = [data.PAGE_TEXT, data.PAGE_FILL].map((patterns) => patterns.flatMap((p) => namesOf(p)));
+  const check = (want, names, spellings = Object.keys(SPELLINGS)) => {
+    for (const spelling of spellings) {
+      count++;
+      if (gates([...names, "zork-ring", "quux-line"], spelling) !== want) wrong.push(`${spelling}: ${names.join(", ")}: ${want ? "not gated" : "gated"}`);
+    }
+  };
+  const checkStates = (text, fill, more) => {
+    check(true, [text, fill, ...more], Object.keys(SPELLINGS).filter((s) => s !== "mode last" || ROLE_RE.test(text) && ROLE_RE.test(fill)));
+    check(true, [`${text}-hover`, `${fill}-hover`, ...more], ["dashed", "nested"]);
+    check(true, [text, `${fill}-hover`, ...more], ["dashed", "nested"]);
+    if (["bg-container", "bg-elevated"].includes(fill)) return; // page text, by its own list in any state
+    check(false, [`${text}-hover`, fill, ...more], ["dashed"]);
+    check(false, [text, `${fill}-hover`, `${text}-hover`, ...more], ["dashed"]);
+  };
+  for (const row of data.PAIR_ROWS) {
+    for (const X of row.only ? row.only.map((w) => `violet-${w}`) : ["violet", "alert-violet", "plum"]) {
+      const more = (row.when ?? []).slice(0, 1).flatMap((p) => namesOf(p, X, "loud"));
+      for (const textPattern of row.text) {
+        for (const fillPattern of [...row.fill, ...(row.next ?? [])]) {
+          const [texts, fills] = [textPattern, fillPattern].map((p) => namesOf(p, X, "loud"));
+          const isBound = [textPattern, fillPattern].every((p) => /(?:^|-)X(?:-|$)/.test(p));
+          for (let i = 0; i < Math.max(texts.length, fills.length); i++) {
+            const [text, fill] = [texts[i % texts.length], fills[i % fills.length]];
+            if (row.no || row.possible) check(false, [text, fill, ...more], ["dashed", "nested"]);
+            else if (text !== fill && !more.includes(fill) && !/-surface-color$/.test(text)) checkStates(text, fill, more);
+            if (!row.no && !row.possible) check(false, [text, isBound ? namesOf(fillPattern, `zork-${X}`, "loud")[i % fills.length] : fill.replace(/[^-]+$/, "zork"), ...more], ["dashed"]);
+            if (row.next?.includes(fillPattern)) check(false, [text, fill, ...namesOf(row.fill[0], X, "loud")], ["dashed"]);
+          }
+        }
+      }
+    }
+  }
+  for (const text of texts) for (const fill of fills.filter((_, i) => i % 7 === texts.indexOf(text) % 7)) check(true, [text, fill], ["dashed", "nested", "group", "mode last"]);
+  for (const text of texts) check(false, [text, "bg-zork"], ["dashed"]);
+  for (const fill of fills) check(false, ["text", fill, `${fill}-foreground`], ["dashed"]);
+  return { count, wrong };
+}
 
 const shadcn = `foreground > background; muted-foreground > background card popover muted
   ${"card popover primary secondary accent sidebar sidebar-primary sidebar-accent".replace(/\S+/g, "$&-foreground > $&;")}`;

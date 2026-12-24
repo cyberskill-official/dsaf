@@ -28,10 +28,8 @@ npx @cyberskill/dsaf tokens . --json --out audit-output/tokens.json
 
 A token file lists text colors and surface colors but rarely says which are drawn together. `dsaf/dtcg-contrast-fail` (`Floor`) fails only for a pair that something shows to be used:
 
-- **The same name.** DSAF splits both names into words (group path, dashes, camel case, digits). It takes away the word that says "text", the word that says "fill" and the words for the normal state. When the words that are left are the same, in any order, the two are a pair: `card-foreground` on `card`, `onPrimary` on `primary`, `text.button.primary` on `bg.button.primary`, `accent-1-foreground` on `accent-1`. Names that differ in any other word are at most possible pairs: `text.button.primary` on `bg.button.secondary`, or `brand-foreground-1` on `brand-background`.
-- **The same state.** `button-text-hover` is text on `button-bg-hover` only. A text without a state is also text on the hover, active, pressed and focus fill, unless this state has a text of its own.
-- **A pair of a known system.** The second table below has the pairs of well-known systems whose names differ, such as `red.contrast` on `red.solid`.
-- **Page text on the page.** `text.default`, `text.link` or `muted-foreground` on `bg.page`, `surface.raised` and other plain surfaces, by the lists in the first table. A surface that has a text of its own, such as `card` with `card-foreground`, takes no page text, unless the second table says so.
+- **The table.** One row of the table below matches both names. DSAF reads a name as words (group path, dashes, camel case, digits) and compares them with the patterns of the row; it does not interpret anything else. `card-foreground` on `card`, `onPrimary` on `primary` and `text.nav.item` on `bg.nav.item` are pairs; `text.button.primary` on `bg.button.secondary` is not.
+- **The page.** The last row has page text and the page with its plain surfaces. A surface that has a text of its own, such as `card` with `card-foreground`, takes no page text, unless another row says so.
 - **A declaration.** When the names do not say it, list the surfaces in the text token (or the texts in the surface token):
 
 ```json
@@ -48,55 +46,64 @@ A token file lists text colors and surface colors but rarely says which are draw
 }
 ```
 
-A declared token that does not exist is reported as `dsaf/dtcg-unresolved-ref`.
+A declared pair is always judged. The table says which token is the text; if it does not, a surface by its name is the fill, and otherwise the declaring token is the text. A declared token that does not exist is reported as `dsaf/dtcg-unresolved-ref`.
 
-The words that DSAF knows:
+How to read the table:
 
-| Words | Used for |
+- X and Y stand for one or more words, the same in the text and in the fill. X is never empty. Words in capitals are sets, listed in the second table.
+- A name that a row matches as the text of another token is no fill: `card-color` with `card-bg`.
+- States count apart: `button-text-hover` is text on `button-bg-hover` only, and a text without a state is also text on the hover, active, pressed and focus fill, unless this state has a text of its own.
+- When both `X` and `X-bg` exist, `X-foreground` belongs to `X`, and `X-foreground` on `X-bg` is a possible pair. If your file means the other one, declare it.
+- `color` is left out as the first word and after a word for text or fill (`bg-color`). A mode (`light`, `dark`) is left out; at the end of a name it is a mode when both exist and the name says text, fill, border, icon or theme. `on-dark` still finds `bg.dark`.
+- A first word that all names of a file share is their prefix and left out, unless it is a component (`alert.bg`, `alert.danger.text`) or a word for text or fill.
+
+| Text | Fill | Known from, conditions |
+|---|---|---|
+| `on-X`, `TEXT-on-X` | `X`, `X-color`, `brand-X` | Material 3: `on-primary` on `primary`; without such a fill also `FILL-X`, `X-FILL` |
+| `Y-on-X` | `Y-X` | `button.on-primary` on `button.primary`; Material 3: `inverse-on-surface` on `inverse-surface`; without such a fill also `Y-FILL-X` |
+| `X-foreground`, `X-fg` | `X`, `X-color` | shadcn/ui, HeroUI: `card-foreground` on `card`; without such a fill also `X-FILL`, `FILL-X` |
+| `X-contrast`, `X-contrast-text`, `X-contrast-color` | `X`, `X-color`, `X-main`, `X-9`, `X-solid`, `X-filled` | MUI (`main`), Radix Themes (`9`), Chakra UI (`solid`), Mantine (`filled`), PrimeVue; without such a fill also `X-FILL` |
+| `X-content` | `X` | daisyUI: `success-content` on `success` |
+| `X-text`, `X-ink`, `X-color`, `X-NOUN`, `X-NOUN-color` | `X-FILL` | Bootstrap: `btn-color` on `btn-bg` |
+| `X-text`, `X-ink`, `X-color`, `X-NOUN`, `X-NOUN-color` | `X` | `card-text` on `card`; `danger-text` is as often a text for the page; X ends in `card`, `panel`, `canvas`, `surface`, `layer`, `page` |
+| `X-TEXT-Y`, `X-color-Y` | `X-FILL-Y` | Carbon: `tag-color-red` on `tag-background-red` |
+| `X-TEXT-Y`, `X-color-Y` | `X-FILL` | **Possible pair** for a text without a fill of its own; `card-text-2` on `card-bg` |
+| `TEXT-X` | `FILL-X` | Primer: `fgColor-muted` on `bgColor-muted`; X is no word for a look or rank |
+| `muted-foreground` | `background`, `card`, `popover` | shadcn/ui |
+| `on-surface`, `on-surface-variant` | `surface`, `surface-dim`, `surface-bright`, `surface-container`, `surface-container-lowest`, `surface-container-low`, `surface-container-high`, `surface-container-highest` | Material 3; only in a file with `primary-container`, `surface-container` |
+| `on-X-fixed-variant` | `X-fixed` | Material 3 |
+| `X-fg` | `X-subtle` | Chakra UI |
+| `X-light-color` | `X-light` | Mantine |
+| `base-content` | `base-100`, `base-200`, `base-300` | daisyUI |
+| `X-text-emphasis` | `X-bg-subtle` | Bootstrap |
+| `fg-on-emphasis` | `bg-X-emphasis` | Primer |
+| `fg-X` | `bg-X-muted` | Primer |
+| `neutral-foreground-on-X` | `X-background` | Fluent UI |
+| `text-X-on-bg-fill` | `bg-fill-X` | Polaris |
+| `text`, `text-TONE`, `X-text` | `bg-container`, `bg-elevated` | Ant Design; only in a file with `bg-layout` |
+| `text-inverse`, `text-X-inverse` | `background-X-bold` | Atlassian |
+| `text-accent-X-bolder` | `background-accent-X-subtle` | Atlassian |
+| `text-accent-X-bolder` | `background-accent-X-bolder` | **No pair**; Atlassian: the text is for the `subtle` fill |
+| `text-inverse` | `background-warning-bold` | **No pair**; Atlassian: it has `text.warning.inverse` |
+| `tertiary-color` | `tertiary-bg` | **No pair**; Bootstrap: two ranks, the lightest text and the lightest fill |
+| `neutral-foreground-4` | `neutral-background-4` | **No pair**; Fluent UI: the numbers are ranks |
+| `status-X-foreground-3`, `palette-X-foreground-3` | `status-X-background-3`, `palette-X-background-3` | **No pair**; Fluent UI: one color for both |
+| `brand-foreground-inverted` | `brand-background-inverted` | **No pair**; Fluent UI: text for the inverted neutral fill |
+| `TEXT`, `TEXT-TEXT`, `NOUN`, `on-SURFACE`, `TEXT-on-SURFACE`, `TEXT-TONE`, `TEXT-TONE-TONE`, `NOUN-TONE`, `body-TEXT`, `body-color`, `default-TEXT`, `base-TEXT`, `main-TEXT`, `page-TEXT`, `muted-TEXT`, `link-TEXT`, `TEXT-TONE-hover`, `TEXT-link-active`, `link-TEXT-hover`, `link-TEXT-active` | `SURFACE`, `card`, `panel`, `layer`, `SURFACE-PLACE`, `SURFACE-PLACE-PLACE`, `PLACE-SURFACE`, `PLACE-SURFACE-PLACE`, `SURFACE-SURFACE`, `SURFACE-PLACE-SURFACE`, `layer-PLACE`, `card-PLACE`, `panel-PLACE` | Page text on the page and its plain surfaces |
+
+| Words | |
 |---|---|
-| `on` | A text, on a fill with or without a fill word. Material 3: `on-primary` on `primary` |
-| `foreground` | A text, on a fill with or without a fill word. shadcn/ui, HeroUI: `card-foreground` on `card` |
-| `contrast-text` | A text, on a fill with or without a fill word. MUI: `primary.contrastText` |
-| `text`, `fg`, `ink`, `title`, `heading`, `subtitle`, `caption`, `copy` | A text, on a fill with a fill word. Primer: `fgColor-muted` on `bgColor-muted`; Atlassian: `color.text.danger` on `color.background.danger` |
-| `content` | A text, on a fill without a fill word. daisyUI: `success-content` on `success` |
-| `contrast` | A text, on a fill without a fill word. Radix Themes: `accent-contrast` |
-| `color` | A text, on a fill with a fill word. Bootstrap: `btn-color` on `btn-bg`; Carbon: `tag-color-red` on `tag-background-red` |
-| `bg`, `background`, `surface`, `fill` | A fill |
-| `default`, `rest`, `base` | The normal state, left out |
+| `text`, `fg`, `foreground`, `ink` | `TEXT` in the table above |
+| `title`, `heading`, `subtitle`, `caption`, `copy` | `NOUN` in the table above |
+| `bg`, `background`, `surface`, `fill` | `FILL` in the table above |
+| `bg`, `background`, `surface`, `canvas` | `SURFACE` in the table above |
+| `default`, `base`, `main`, `page`, `body`, `app`, `root`, `screen`, `site`, `content`, `paper`, `elevation`, `layer`, `surface`, `container`, `card`, `panel`, `raised`, `sunken`, `elevated`, `overlay`, `lowest`, `lower`, `low`, `high`, `higher`, `highest`, `variant`, `dim`, `bright`, `1`, `2`, `3`, `4`, `5` | `PLACE` in the table above |
+| `main`, `neutral`, `body`, `paragraph`, `label`, `content`, `title`, `heading`, `subtitle`, `caption`, `copy`, `primary`, `secondary`, `tertiary`, `quaternary`, `muted`, `subtle`, `subtlest`, `subdued`, `weak`, `faint`, `strong`, `emphasis`, `link`, `links`, `visited`, `accent`, `brand`, `danger`, `error`, `critical`, `destructive`, `attention`, `warning`, `warn`, `success`, `positive`, `negative`, `info`, `notice`, `help`, `helper`, `hint`, `placeholder` | `TONE` in the table above |
+| `white`, `black`, `light`, `dark`, `gray`, `grey`, `red`, `orange`, `yellow`, `green`, `teal`, `cyan`, `blue`, `purple`, `pink`, `primary`, `secondary`, `tertiary`, `quaternary`, a shade such as `900` | Looks and ranks: alone after `text` they do not name a fill |
 | `hover`, `hovered`, `active`, `pressed`, `focus`, `focused` | States |
-| `color`, `colors`, `colour`, `colours`, `component`, `components`, `semantic`, `semantics`, `theme`, `themes`, `token`, `tokens`, `sys`, `system`, `alias`, `aliases`, `core`, `global`, `ui`, `ds`, `ref`, `foundation`, `foundations` | Left out |
-| `white`, `black`, `light`, `dark`, `primary`, `secondary`, `tertiary`, `quaternary` | Alone after `text` or `fg`: how the text looks or ranks, not its fill |
-| `muted-foreground`, `on-surface`, `on-background`; `text`, `fg`, `foreground`, `ink`, `title`, `heading`, `subtitle`, `caption`, `copy`, alone or with `default`, `base`, `main`, `neutral`, `body`, `paragraph`, `label`, `content`, `primary`, `secondary`, `tertiary`, `quaternary`, `muted`, `subtle`, `subtlest`, `subdued`, `weak`, `faint`, `strong`, `emphasis`, `link`, `links`, `hover`, `visited`, `accent`, `brand`, `danger`, `error`, `critical`, `destructive`, `attention`, `warning`, `warn`, `success`, `positive`, `negative`, `info`, `notice`, `help`, `helper`, `hint`, `placeholder` | Page text |
-| `bg`, `background`, `surface`, `canvas`, `card`, `panel`, `layer`, alone or with `default`, `base`, `main`, `page`, `body`, `app`, `root`, `screen`, `site`, `content`, `paper`, `elevation`, `raised`, `sunken`, `elevated`, `overlay`, `container`, `lowest`, `lower`, `low`, `high`, `higher`, `highest`, `variant`, `dim`, `bright`, `1`, `2`, `3`, `4`, `5` | Page surface |
-
-The pairs of known systems, where X stands for one or more words:
-
-| System | Text | Fill | |
-|---|---|---|---|
-| shadcn/ui | `muted-foreground` | `card`, `popover` | a pair |
-| a `brand` group | `on-X` | `brand-X` | a pair |
-| Material 3 | `on-surface`, `on-surface-variant` | `surface`, `surface-dim`, `surface-bright`, `surface-container`, `surface-container-lowest`, `surface-container-low`, `surface-container-high`, `surface-container-highest` | a pair |
-| Material 3 | `on-X-fixed-variant` | `X-fixed` | a pair |
-| MUI | `X-contrast-text` | `X-main` | a pair |
-| Radix Themes | `X-contrast` | `X-9` | a pair |
-| Chakra UI | `X-contrast` | `X-solid` | a pair |
-| Chakra UI | `X-fg` | `X-subtle` | a pair |
-| Mantine | `X-contrast` | `X-filled` | a pair |
-| Mantine | `X-light-color` | `X-light` | a pair |
-| daisyUI | `base-content` | `base-100`, `base-200`, `base-300` | a pair |
-| Bootstrap | `X-text-emphasis` | `X-bg-subtle` | a pair |
-| Primer | `fg-on-emphasis` | `bg-emphasis`, `bg-X-emphasis` | a pair |
-| Primer | `fg-X` | `bg-X-muted` | a pair |
-| Fluent UI | `neutral-foreground-on-X` | `X-background` | a pair |
-| Atlassian | `text-inverse` | `background-X-bold` | a pair |
-| Atlassian | `text-X-inverse` | `background-X-bold` | a pair |
-| Atlassian | `text-accent-X-bolder` | `background-accent-X-subtle` | a pair |
-| Atlassian | `text-accent-X-bolder` | `background-accent-X-bolder` | no pair |
-| Atlassian | `text-inverse` | `background-warning-bold` | no pair |
-| Bootstrap | `tertiary-color` | `tertiary-bg` | no pair |
-| Fluent UI | `neutral-foreground-4` | `neutral-background-4` | no pair |
-| Fluent UI | `status-X-foreground-3`, `palette-X-foreground-3` | `status-X-background-3`, `palette-X-background-3` | no pair |
-| Fluent UI | `brand-foreground-inverted` | `brand-background-inverted` | no pair |
+| `default`, `rest`, `base` | The normal state, left out after another word |
+| `component`, `components`, `semantic`, `semantics`, `theme`, `themes`, `token`, `tokens`, `sys`, `system`, `alias`, `aliases`, `core`, `global`, `ui`, `ds`, `ref`, `foundation`, `foundations` | Left out |
+| `accordion`, `alert`, `avatar`, `badge`, `banner`, `breadcrumb`, `btn`, `button`, `callout`, `card`, `checkbox`, `chip`, `dialog`, `drawer`, `dropdown`, `field`, `footer`, `form`, `header`, `hero`, `input`, `item`, `label`, `link`, `list`, `menu`, `modal`, `nav`, `navbar`, `notification`, `pagination`, `panel`, `pill`, `popover`, `progress`, `radio`, `row`, `section`, `select`, `sidebar`, `slider`, `snackbar`, `stepper`, `switch`, `tab`, `table`, `tabs`, `tag`, `textarea`, `tile`, `toast`, `toggle`, `toolbar`, `tooltip` | Components: never left out as the prefix of a file |
 
 Every other text and surface combination below `4.5:1`, such as `text.primary` on `bg.danger`, is a possible pair, unless one of the two already has a partner by its name (`button.ink` with `button.bg`), or the text names another component or fill. `dsaf/dtcg-contrast-possible` lists them as one `Finish` note per text token, and the JSON report has them in `dtcgModes.contrast.possiblePairs`. They never gate. `dsaf/token-syntax-contrast` uses the same page surfaces when the file defines no code surface.
 
@@ -133,7 +140,7 @@ npx @cyberskill/dsaf design-md diff main/DESIGN.md feature/DESIGN.md --json
 
 Beyond frontmatter alias validation and WCAG contrast checks (`dsaf/design-md-contrast-fail` at `Floor`, covering semantic color pairs and every component that sets both `textColor` and `backgroundColor`; `dsaf/design-md-broken-ref` for invalid relative links or `#anchor` targets), DSAF warns when `colors` defines no `primary` (`dsaf/design-md-missing-primary`, experimental). It reports a `colors` entry or a component color property (`textColor`, `backgroundColor`, `color`, `background`, `borderColor` and their kebab-case spellings) whose value is neither a CSS color nor a reference, such as `"#f7f9fag"`, a 5-digit hex, an `rgb()` channel above 255 or an unquoted invalid hex such as `#12g` that YAML reads as a comment (`dsaf/design-md-invalid-color`, experimental `Floor`); contrast pairs that involve such a color are skipped rather than measured. People often write a hex without quotes (`primary: #1b2a33`), which strict YAML reads as a comment, leaving the key empty. Where a color is expected (a `colors` entry or a component color property), DSAF reads such a value as the color it spells when the comment starts with a valid hex of 3, 4, 6 or 8 digits followed by the end of the line or a further ` # comment`, so contrast checks, token export and the other DESIGN.md rules see the intended color. Real comments keep working: a `# note` line, `key: value # note` and a hex followed by other words (`#abc dark`) are read as YAML reads them. Because other DESIGN.md tools still see an empty value, each such occurrence is reported with a request to quote it (`dsaf/design-md-unquoted-hex`, experimental `Reflex`, also under `--spec-only`). It also warns about a key defined twice in the same YAML mapping at any depth, or a color name given two different values in the same Markdown table (`dsaf/design-md-duplicate-key`, experimental `Reflex`), because YAML parsers disagree on which duplicate wins.
 
-In a `colors` group, an entry called `title`, `label`, `role`, `type`, `name` or another metadata word is a role when it holds a color, a size or a reference, and metadata when it holds prose (`description: "Our palette"`). Inside a token (`$value`, or `value` next to metadata only) and with a `$` prefix it is always metadata. A token cannot hold roles: in `on-surface: { $value: "#0F172A", muted: "#EEEEEE" }`, `muted` is reported as `dsaf/design-md-invalid-color`. The contrast pairs of a DESIGN.md are fixed role pairs (ink on canvas, on-primary on primary and so on) and the text and background of one component, so they need no declaration.
+In a `colors` group, an entry called `title`, `label`, `role`, `type`, `name` or another metadata word is a role when it holds a color, a size or a reference, and metadata when it holds prose (`description: "Our palette"`). Inside a token (`$value`, or `value` next to metadata only) and with a `$` prefix it is always metadata. A token cannot hold roles: in `on-surface: { $value: "#0F172A", muted: "#EEEEEE" }`, `muted` is reported as `dsaf/design-md-invalid-color`. The contrast pairs of a DESIGN.md are fixed role pairs (ink on canvas, on-primary on primary and so on) and the text and background of one component, so they need no declaration. Both are checked in light and in dark mode; a color that the `dark` group does not set keeps its light value there. In a Markdown color table, a column with the header `Dark` (`| Role | Light | Dark |`) has the dark values.
 
 `design-md export` leaves out every color that is not usable, writes the rest, names each one on stderr and exits `1`. When two keys give the same name (`a b` and `a-b`), a note on stderr says so, and the last one counts. The MCP tool returns them in `skipped`. In the `dtcg` format, each `typography`, `spacing` and `rounded` value gets the type that its key and value have (`lineHeight: 1.1` is a `number`, `lineHeight: 24px` a `dimension`). A value that DTCG has no type for, such as `letterSpacing: normal`, gets the type `string`.
 

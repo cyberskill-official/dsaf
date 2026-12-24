@@ -19,7 +19,9 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { discoverChromeFallbackPaths } from "../../skill/scripts/audit-runtime.mjs";
 import { DSAF_VERSION } from "../../skill/scripts/version.mjs";
+import { FIX_PAGES, compareFixedPage } from "../rules/fix-browser.mjs";
 import { CASES, REPO_ROOT, makeMinimalWorkspace, makeWorkspace, normalise, runCase } from "./cases.mjs";
 import { validate, validateSchemaSubset } from "./validate.mjs";
 
@@ -55,6 +57,21 @@ function check(name, json) {
     assert.ok(fn(json), `ajv disagrees with tests/schemas/validate.mjs: ${JSON.stringify((fn.errors || []).slice(0, 5))}`);
   }
 }
+
+// Not a schema, but the suite that has a browser in CI.
+test("dsaf fix changes on a page only what docs/getting-started.md says", { skip: hasPlaywright ? false : "Playwright is not resolvable (set NODE_PATH)" }, async () => {
+  const { chromium } = optional("playwright") || optional("@playwright/test");
+  const browser = await chromium.launch(existsSync(chromium.executablePath()) ? {} : { executablePath: discoverChromeFallbackPaths()[0] });
+  try {
+    const page = await browser.newPage();
+    for (const [css, isEdited] of FIX_PAGES) {
+      const { edited, differences } = await compareFixedPage(page, css);
+      assert.deepEqual({ edited, differences }, { edited: isEdited, differences: [] }, css);
+    }
+  } finally {
+    await browser.close();
+  }
+});
 
 const workspaces = [];
 after(() => workspaces.forEach((w) => w.ws.cleanup()));

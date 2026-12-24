@@ -1,88 +1,106 @@
 /**
  * Which text and fill of a token file are drawn together, by their names alone. dsaf/dtcg-contrast-fail gates these pairs
- * (and the declared ones); every other failing pair is a possible one. The data is also the table in
- * docs/design-system-auditing.md, which tests/rules/contrast-pairs.mjs compares with it.
+ * (and the declared ones); every other failing pair is a possible one. A pair needs one row of PAIR_ROWS that has both
+ * names, or a name of PAGE_TEXT and one of PAGE_FILL. docs/design-system-auditing.md prints the data, and
+ * tests/rules/contrast-pairs.mjs compares it and makes names from every row.
  */
 
 const list = (text) => text.split(" ");
-/** Words that say nothing about the pair, wherever they stand. */
-export const IGNORED_WORDS = list("color colors colour colours component components semantic semantics theme themes token tokens sys system alias aliases core global ui ds ref foundation foundations");
-/** Words for the normal state: "button.bg.default" is "button.bg". */
+/** Words that are left out wherever they stand. */
+export const IGNORED_WORDS = list("component components semantic semantics theme themes token tokens sys system alias aliases core global ui ds ref foundation foundations");
+/** Words for the normal state, left out after another word: "button.bg.default" is "button.bg". */
 export const NORMAL_WORDS = list("default rest base");
 /** A text without a state is also the text of its fill in these states, unless the state has a text of its own. */
 export const STATE_WORDS = list("hover hovered active pressed focus focused");
-/** The words that say that a name is a fill. "container" is none: in Material 3 "primary-container" is another fill than "primary". */
-export const FILL_ROLES = list("bg background surface fill");
+/** A first word that all names of a file share is its prefix ("acme-body-bg") and left out, but not when it is one of these. */
+export const COMPONENT_WORDS = list(
+  "accordion alert avatar badge banner breadcrumb btn button callout card checkbox chip dialog drawer dropdown field footer form header hero input item label link list menu modal nav navbar notification " +
+    "pagination panel pill popover progress radio row section select sidebar slider snackbar stepper switch tab table tabs tag textarea tile toast toggle toolbar tooltip"
+);
 
-/** The words that say that a name is a text. `bare`: also the text of a fill without a fill word ("card"); `role`: of one with a fill word ("card-bg"). */
-export const TEXT_ROLES = [
-  { words: ["on"], bare: true, role: true, from: "Material 3: `on-primary` on `primary`" },
-  { words: ["foreground"], bare: true, role: true, from: "shadcn/ui, HeroUI: `card-foreground` on `card`" },
-  { words: ["contrast-text"], bare: true, role: true, from: "MUI: `primary.contrastText`" },
-  { words: list("text fg ink title heading subtitle caption copy"), bare: false, role: true, from: "Primer: `fgColor-muted` on `bgColor-muted`; Atlassian: `color.text.danger` on `color.background.danger`" },
-  { words: ["content"], bare: true, role: false, from: "daisyUI: `success-content` on `success`" },
-  { words: ["contrast"], bare: true, role: false, from: "Radix Themes: `accent-contrast`" },
-  { words: ["color"], bare: false, role: true, from: "Bootstrap: `btn-color` on `btn-bg`; Carbon: `tag-color-red` on `tag-background-red`" },
-];
-
-/** Text names that say how the text looks or ranks, not what it stands on: "text.white" is not for "bg.white", nor "text.primary" for "bg.primary". */
-export const TEXT_LOOKS = list("white black light dark");
-export const TEXT_RANKS = list("primary secondary tertiary quaternary");
-
-/** Pairs of well-known systems whose names differ in another word. X stands for one or more words. */
-export const SYSTEM_PAIRS = [
-  { system: "shadcn/ui", text: ["muted-foreground"], fill: list("card popover") },
-  { system: "a `brand` group", text: ["on-X"], fill: ["brand-X"] },
-  { system: "Material 3", text: list("on-surface on-surface-variant"), fill: list("surface surface-dim surface-bright surface-container surface-container-lowest surface-container-low surface-container-high surface-container-highest") },
-  { system: "Material 3", text: ["on-X-fixed-variant"], fill: ["X-fixed"] },
-  { system: "MUI", text: ["X-contrast-text"], fill: ["X-main"] },
-  { system: "Radix Themes", text: ["X-contrast"], fill: ["X-9"] },
-  { system: "Chakra UI", text: ["X-contrast"], fill: ["X-solid"] },
-  { system: "Chakra UI", text: ["X-fg"], fill: ["X-subtle"] },
-  { system: "Mantine", text: ["X-contrast"], fill: ["X-filled"] },
-  { system: "Mantine", text: ["X-light-color"], fill: ["X-light"] },
-  { system: "daisyUI", text: ["base-content"], fill: list("base-100 base-200 base-300") },
-  { system: "Bootstrap", text: ["X-text-emphasis"], fill: ["X-bg-subtle"] },
-  { system: "Primer", text: ["fg-on-emphasis"], fill: list("bg-emphasis bg-X-emphasis") },
-  { system: "Primer", text: ["fg-X"], fill: ["bg-X-muted"] },
-  { system: "Fluent UI", text: ["neutral-foreground-on-X"], fill: ["X-background"] },
-  { system: "Atlassian", text: ["text-inverse"], fill: ["background-X-bold"] },
-  { system: "Atlassian", text: ["text-X-inverse"], fill: ["background-X-bold"] },
-  { system: "Atlassian", text: ["text-accent-X-bolder"], fill: ["background-accent-X-subtle"] },
-];
-/** Names of well-known systems that have the same words and are not drawn together. */
-export const SYSTEM_NO_PAIRS = [
-  { system: "Atlassian", text: ["text-accent-X-bolder"], fill: ["background-accent-X-bolder"] }, // text for the "subtle" fill
-  { system: "Atlassian", text: ["text-inverse"], fill: ["background-warning-bold"] }, // it has "text.warning.inverse"
-  { system: "Bootstrap", text: ["tertiary-color"], fill: ["tertiary-bg"] }, // two ranks: the lightest text and the lightest fill
-  { system: "Fluent UI", text: ["neutral-foreground-4"], fill: ["neutral-background-4"] }, // the numbers are ranks
-  { system: "Fluent UI", text: ["status-X-foreground-3", "palette-X-foreground-3"], fill: ["status-X-background-3", "palette-X-background-3"] }, // one color for both
-  { system: "Fluent UI", text: ["brand-foreground-inverted"], fill: ["brand-background-inverted"] }, // text for the inverted neutral fill
-];
-
-/** Text for the page, and the page with its plain surfaces: a noun with any of the words, or one of the names. A page text is not used on a surface that has a text of its own ("card-foreground" on "card"). The noun of a text stands first ("text.link"), and "text" also last ("link-text"). */
-export const PAGE_TEXT = {
-  nouns: list("text fg foreground ink title heading subtitle caption copy"),
-  words: list(
-    "default base main neutral body paragraph label content primary secondary tertiary quaternary muted subtle subtlest subdued weak faint strong emphasis link links hover visited " +
+/** Words that a pattern names together: `TEXT-X` stands for "text-X", "fg-X" and so on. */
+export const SETS = {
+  TEXT: list("text fg foreground ink"),
+  NOUN: list("title heading subtitle caption copy"),
+  FILL: list("bg background surface fill"),
+  SURFACE: list("bg background surface canvas"),
+  PLACE: list("default base main page body app root screen site content paper elevation layer surface container card panel raised sunken elevated overlay lowest lower low high higher highest variant dim bright 1 2 3 4 5"),
+  TONE: list(
+    "main neutral body paragraph label content title heading subtitle caption copy primary secondary tertiary quaternary muted subtle subtlest subdued weak faint strong emphasis link links visited " +
       "accent brand danger error critical destructive attention warning warn success positive negative info notice help helper hint placeholder"
   ),
-  names: list("muted-foreground on-surface on-background"),
 };
-export const PAGE_FILL = {
-  nouns: list("bg background surface canvas card panel layer"),
-  words: list("default base main page body app root screen site content paper elevation raised sunken elevated overlay container lowest lower low high higher highest variant dim bright 1 2 3 4 5"),
-};
+/** "text-white" on "bg-white": such an X says how the text looks or ranks, not what it stands on. */
+export const LOOKS = list("white black light dark gray grey red orange yellow green teal cyan blue purple pink primary secondary tertiary quaternary");
 
-const [ignored, normal, states, fillRoles] = [IGNORED_WORDS, NORMAL_WORDS, STATE_WORDS, FILL_ROLES].map((words) => new Set(words));
-/** A fill that is a surface by its name alone: "card-text" is on "card", "danger-text" is as often danger-colored text for the page as text on "danger". */
-const isSurfaceWord = (w) => fillRoles.has(w) || /^(?:card|panel|canvas)$/.test(w);
-const isColorWord = (w) => /^colou?r$/.test(w);
-/** Shades of a scale ("gray-900") are no names for a pair, but for "on-gray-900". */
-const isShade = (w) => /^(?:25|50|75|[1-9]00|950)$/.test(w);
+/**
+ * X and Y stand for one or more words, the same in both names. `next`: fills of the text only when the file has none of
+ * `fill` for the same X. `when`: the row counts only in a file with one of these names. `except`: X is none of LOOKS and no
+ * shade ("gray-900"). Y never is a word of TEXT ("text-on-x" on "text-x"). `only`: the last word of X, without a number, is one of these.
+ * `possible`: a possible pair at most, for a text without a fill of its own. `no`: such names are no pair, whatever another row says.
+ */
+export const PAIR_ROWS = [
+  { text: ["on-X", "TEXT-on-X"], fill: ["X", "X-color", "brand-X"], next: ["FILL-X", "X-FILL"], from: "Material 3: `on-primary` on `primary`" },
+  { text: ["Y-on-X"], fill: ["Y-X"], next: ["Y-FILL-X"], from: "`button.on-primary` on `button.primary`; Material 3: `inverse-on-surface` on `inverse-surface`" },
+  { text: ["X-foreground", "X-fg"], fill: ["X", "X-color"], next: ["X-FILL", "FILL-X"], from: "shadcn/ui, HeroUI: `card-foreground` on `card`" },
+  { text: ["X-contrast", "X-contrast-text", "X-contrast-color"], fill: ["X", "X-color", "X-main", "X-9", "X-solid", "X-filled"], next: ["X-FILL"], from: "MUI (`main`), Radix Themes (`9`), Chakra UI (`solid`), Mantine (`filled`), PrimeVue" },
+  { text: ["X-content"], fill: ["X"], from: "daisyUI: `success-content` on `success`" },
+  { text: ["X-text", "X-ink", "X-color", "X-NOUN", "X-NOUN-color"], fill: ["X-FILL"], from: "Bootstrap: `btn-color` on `btn-bg`" },
+  { text: ["X-text", "X-ink", "X-color", "X-NOUN", "X-NOUN-color"], fill: ["X"], only: list("card panel canvas surface layer page"), from: "`card-text` on `card`; `danger-text` is as often a text for the page" },
+  { text: ["X-TEXT-Y", "X-color-Y"], fill: ["X-FILL-Y"], from: "Carbon: `tag-color-red` on `tag-background-red`" },
+  { text: ["X-TEXT-Y", "X-color-Y"], fill: ["X-FILL"], possible: true, from: "`card-text-2` on `card-bg`" },
+  { text: ["TEXT-X"], fill: ["FILL-X"], except: true, from: "Primer: `fgColor-muted` on `bgColor-muted`" },
+  { text: ["muted-foreground"], fill: ["background", "card", "popover"], from: "shadcn/ui" },
+  {
+    text: ["on-surface", "on-surface-variant"],
+    fill: ["surface", "surface-dim", "surface-bright", "surface-container", "surface-container-lowest", "surface-container-low", "surface-container-high", "surface-container-highest"],
+    when: ["primary-container", "surface-container"],
+    from: "Material 3",
+  },
+  { text: ["on-X-fixed-variant"], fill: ["X-fixed"], from: "Material 3" },
+  { text: ["X-fg"], fill: ["X-subtle"], from: "Chakra UI" },
+  { text: ["X-light-color"], fill: ["X-light"], from: "Mantine" },
+  { text: ["base-content"], fill: ["base-100", "base-200", "base-300"], from: "daisyUI" },
+  { text: ["X-text-emphasis"], fill: ["X-bg-subtle"], from: "Bootstrap" },
+  { text: ["fg-on-emphasis"], fill: ["bg-X-emphasis"], from: "Primer" },
+  { text: ["fg-X"], fill: ["bg-X-muted"], from: "Primer" },
+  { text: ["neutral-foreground-on-X"], fill: ["X-background"], from: "Fluent UI" },
+  { text: ["text-X-on-bg-fill"], fill: ["bg-fill-X"], from: "Polaris" },
+  { text: ["text", "text-TONE", "X-text"], fill: ["bg-container", "bg-elevated"], when: ["bg-layout"], from: "Ant Design" },
+  { text: ["text-inverse", "text-X-inverse"], fill: ["background-X-bold"], from: "Atlassian" },
+  { text: ["text-accent-X-bolder"], fill: ["background-accent-X-subtle"], from: "Atlassian" },
+  { text: ["text-accent-X-bolder"], fill: ["background-accent-X-bolder"], no: true, from: "Atlassian: the text is for the `subtle` fill" },
+  { text: ["text-inverse"], fill: ["background-warning-bold"], no: true, from: "Atlassian: it has `text.warning.inverse`" },
+  { text: ["tertiary-color"], fill: ["tertiary-bg"], no: true, from: "Bootstrap: two ranks, the lightest text and the lightest fill" },
+  { text: ["neutral-foreground-4"], fill: ["neutral-background-4"], no: true, from: "Fluent UI: the numbers are ranks" },
+  { text: ["status-X-foreground-3", "palette-X-foreground-3"], fill: ["status-X-background-3", "palette-X-background-3"], no: true, from: "Fluent UI: one color for both" },
+  { text: ["brand-foreground-inverted"], fill: ["brand-background-inverted"], no: true, from: "Fluent UI: text for the inverted neutral fill" },
+];
+/** Text for the page, and the page with its plain surfaces. A surface that has a text of its own takes no page text. */
+export const PAGE_TEXT = list("TEXT TEXT-TEXT NOUN on-SURFACE TEXT-on-SURFACE TEXT-TONE TEXT-TONE-TONE NOUN-TONE body-TEXT body-color default-TEXT base-TEXT main-TEXT page-TEXT muted-TEXT link-TEXT TEXT-TONE-hover TEXT-link-active link-TEXT-hover link-TEXT-active");
+export const PAGE_FILL = list("SURFACE card panel layer SURFACE-PLACE SURFACE-PLACE-PLACE PLACE-SURFACE PLACE-SURFACE-PLACE SURFACE-SURFACE SURFACE-PLACE-SURFACE layer-PLACE card-PLACE panel-PLACE");
+
+const SHADE_RE = /(?:^|-)(?:25|50|75|[1-9]00|950)(?:-|$)/;
+/** A pattern as a test of a name: what X and Y stand for, or null. X and Y that are known stand for themselves. */
+const compile = (pattern) => {
+  const parts = pattern.split("-").map((p) => (p === "X" || p === "Y" ? `(?<${p}>.+)` : SETS[p] ? `(?:${SETS[p].join("|")})` : p));
+  const re = new RegExp(`^${parts.join("-")}$`);
+  return (name) => {
+    const m = re.exec(name);
+    return m && { X: m.groups?.X, Y: m.groups?.Y };
+  };
+};
+/** The names that a fill pattern stands for when X and Y are known: "X-FILL" is "card-bg", "card-background" and so on. */
+const namesFor = (pattern, known) => pattern.split("-").reduce((names, p) => names.flatMap((n) => (known[p] ? [known[p]] : SETS[p] ?? [p]).map((w) => (n ? `${n}-${w}` : w))), [""]);
+const hasUnknown = (pattern, known) => /(?:^|-)[XY](?:-|$)/.test(pattern.replace(/(^|-)([XY])(?=-|$)/g, (m, dash, p) => (known[p] ? dash : m)));
+const rows = PAIR_ROWS.map((row) => ({ ...row, test: row.text.map(compile), when: row.when?.map(compile) }));
+const [pageText, pageFill] = [PAGE_TEXT, PAGE_FILL].map((patterns) => patterns.map(compile));
+
+const [ignored, normal, states, components] = [IGNORED_WORDS, NORMAL_WORDS, STATE_WORDS, COMPONENT_WORDS].map((words) => new Set(words));
+const roleWords = new Set([...SETS.TEXT, ...SETS.FILL]);
 
 /** The words of a token name: path, dashes, camel case and digits. "accent1Text" is accent, 1, text. */
-export const nameWords = (path) =>
+const nameWords = (path) =>
   String(path)
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
@@ -90,134 +108,89 @@ export const nameWords = (path) =>
     .replace(/(^|[^a-z])on(?=(?:primary|secondary|accent|brand|danger|error|warning|success|info|surface|background|bg|card|panel|inverse|dark|light)(?![a-z]))/g, "$1on ")
     .replace(/\d+/g, (n) => ` ${Number(n)} `)
     .split(/[^a-z0-9]+/)
-    .filter(Boolean);
+    .filter((w) => w && !ignored.has(w))
+    .map((w) => (/^colou?rs?$/.test(w) ? "color" : w));
+const withoutColorGroup = (words) => words.slice(words.findIndex((w) => w !== "color"));
 
-/** The words of a name without its state and the words for "normal", in any order, and the state. */
-function restOf(words) {
-  const own = words.filter((w) => !ignored.has(w) && !states.has(w));
-  const named = own.filter((w) => !normal.has(w));
-  return { rest: (named.length > 0 ? named : own).sort().join(" "), state: words.filter((w) => states.has(w)).sort().join(" ") };
-}
-
-/** What a text says about its fill: the words that are left without the word for "text", or null for a name that is no text. */
-function textOf(words, plain) {
-  const own = words.filter((w) => !ignored.has(w));
-  // "card-title-bg" is a fill, and so is Ant Design's "bg-text-hover".
-  const last = own.findLast((w) => !states.has(w) && !normal.has(w) && !/^\d+$/.test(w));
-  if ((fillRoles.has(last) || /^(?:bg|background)$/.test(own[0])) && !own.includes("on")) return null;
-  for (const { words: roles, bare, role } of TEXT_ROLES) {
-    for (const name of roles) {
-      if (name === "color") {
-        // "btn-color" is a text; the "color" of "theme.color.card" is a group.
-        if (words.some((w, i) => isColorWord(w) && words.slice(0, i).some((x) => !ignored.has(x)))) return { ...restOf(own), bare, role };
-        continue;
-      }
-      const parts = name.split("-");
-      const at = own.findLastIndex((_, i) => parts.every((p, k) => own[i + k] === p));
-      const isLast = own.slice(at + parts.length).every((w) => states.has(w) || normal.has(w));
-      if (at === -1 || (name === "on" ? isLast : /^cont(?:ent|rast)$/.test(name) && !isLast)) continue;
-      let left = own.toSpliced(at, parts.length);
-      // "text.on-primary" says twice that it is a text.
-      if (name === "on") left = left.filter((w) => !/^(?:text|fg|foreground)$/.test(w));
-      const isLook = /^(?:text|fg)$/.test(name) && plain.length === 2 && (TEXT_LOOKS.some((w) => plain.includes(w)) || (plain[0] === name && TEXT_RANKS.includes(plain[1])));
-      if (isLook || (name !== "on" && left.some(isShade))) return { rest: "", state: "", bare: false, role: false };
-      return { ...restOf(left), bare, role };
-    }
-  }
-  return null;
-}
-
-/** The names that a fill goes by: as it stands, and without each one of its fill words. */
-function fillsOf(words) {
-  const own = words.filter((w) => !ignored.has(w));
-  const names = [{ ...restOf(own), role: own.some(isSurfaceWord) }];
-  own.forEach((w, i) => fillRoles.has(w) && names.push({ ...restOf(own.toSpliced(i, 1)), role: true }));
-  return names;
-}
-
-const [systemPairs, systemNoPairs] = [SYSTEM_PAIRS, SYSTEM_NO_PAIRS].map((rows) => rows.map(({ text, fill }) => [text, fill].map((names) => names.map((name) => name.split("-")))));
 const cached = (fn) => {
   const known = new Map();
   return (key) => known.get(key) ?? known.set(key, fn(key)).get(key);
 };
-/** The words that X stands for, "" for a name without X, or null when the name is another one. */
-function matchName(pattern, words) {
-  const at = pattern.indexOf("X");
-  if (at === -1) return pattern.join(" ") === words.join(" ") ? "" : null;
-  const [head, tail] = [pattern.slice(0, at), pattern.slice(at + 1)];
-  if (words.length <= head.length + tail.length || !head.every((w, i) => w === words[i]) || !tail.every((w, i) => w === words[words.length - tail.length + i])) return null;
-  const x = words.slice(head.length, words.length - tail.length).join(" ");
-  return isColorWord(x) ? null : x;
-}
-/** The rows that a name matches on one side (0 the text, 1 the fill), each with what X stands for. */
-const rowsOf = (rows, side, spellings) =>
-  rows.flatMap((row, i) => {
-    const xs = row[side].flatMap((name) => spellings.map((words) => matchName(name, words))).filter((x) => x !== null);
-    return xs.length > 0 ? [[i, xs]] : [];
-  });
-const shareRow = (textRows, fillRows) => textRows.some(([i, xs]) => fillRows.some(([k, ys]) => i === k && (xs.includes("") || ys.some((y) => y === "" || xs.includes(y)))));
-
-/** "text.on-X" is "on-X". */
-const withoutTextNoun = (name) => (name[1] === "on" && /^(?:text|fg|foreground)$/.test(name[0]) ? name.slice(1) : name);
-function isPageText(name) {
-  const { nouns, words, names } = PAGE_TEXT;
-  const [noun, ...rest] = name.at(-1) === "text" ? ["text", ...name.slice(0, -1)] : name;
-  if (names.includes(withoutTextNoun(name).join("-"))) return true;
-  // "text-hover" is the text of something that has a state, and that is not the page.
-  return nouns.includes(noun) && rest.every((w) => nouns.includes(w) || words.includes(w)) && (rest.length === 0 || rest.some((w) => !states.has(w)));
-}
-/** Tests the words of a name: is it the page or one of its plain surfaces? */
-export const isPageFill = (name) => name.some((w) => PAGE_FILL.nouns.includes(w)) && name.every((w) => PAGE_FILL.nouns.includes(w) || PAGE_FILL.words.includes(w));
 
 /**
- * Tests for the names in `paths` (all colors of one mode). `isText` is true for a name that says that it is a text, and
- * `isTaken` for one that has a partner of its own; `reason` says why a text is drawn on a fill: "name" (the same words), "system" (a pair of a known system), "page"
- * (text for the page on the page), or null.
+ * Tests for the colors of one mode, each `{ path, roleBasePath }`: the second is the name without its mode. `isText` is
+ * true for a name that says that it is a text, `isPageFill` for the page and its plain surfaces, and `isTaken` for a name that
+ * has a partner of its own. `pair` is "yes" for a text that is drawn on a fill, "next" when only a better fill stops it, or null.
  */
-export function contrastPairTest(paths) {
-  const parsed = new Map();
-  const all = paths.map(nameWords);
-  // "--bs-body-color" next to "--bs-body-bg": a word that all names start with is the prefix of the file.
-  let prefix = 0;
-  while (all.length > 2 && all.every((w) => w.length > prefix + 1 && w[prefix] === all[0][prefix])) prefix++;
-  const parse = (path) => {
-    if (!parsed.has(path)) {
-      const words = nameWords(path);
-      const [full, bare] = [words, words.slice(prefix)].map((n) => n.filter((w) => !ignored.has(w) || isColorWord(w)));
-      const plain = bare.filter((w) => !isColorWord(w));
-      // The rows of known systems name some words that this rule leaves out ("light-color", "base-content"), and write "on-X" for "text.on-X".
-      const forRows = [full, bare, plain, withoutTextNoun(plain)].map((n) => n.filter((w) => !states.has(w))).flatMap((n) => [n, n.filter((w) => !normal.has(w))]);
-      parsed.set(path, { text: textOf(words, plain), fills: fillsOf(words), isPageText: isPageText(plain), isPageFill: isPageFill(plain), state: restOf(words).state });
-      for (const [key, rows] of [["pairs", systemPairs], ["noPairs", systemNoPairs]]) parsed.get(path)[key] = [0, 1].map((side) => rowsOf(rows, side, forRows));
-    }
-    return parsed.get(path);
+export function contrastPairTest(entries) {
+  const baseOf = (entry) => entry.roleBasePath ?? entry.path;
+  const all = entries.map((e) => withoutColorGroup(nameWords(baseOf(e))));
+  const prefix = [];
+  for (let w; all.length > 2 && (w = all[0][prefix.length]) && !components.has(w) && !roleWords.has(w); prefix.push(w)) {
+    if (!all.every((words) => words.length > prefix.length + 1 && words[prefix.length] === w)) break;
+  }
+
+  /** The name of a path as the patterns read it. "color" is a word after another one ("btn-color"), but not in "bg-color". */
+  const nameOf = (words) => {
+    const kept = words.filter((w, i) => i === 0 || !normal.has(w)).filter((w, i, all) => i === 0 || w !== "color" || !roleWords.has(all[i - 1]));
+    return { full: kept.join("-").slice(0, 300), name: kept.filter((w) => !states.has(w)).join("-").slice(0, 300), state: kept.filter((w) => states.has(w)).join("-") };
   };
-  const names = [...new Set(paths)].map(parse);
-  const texts = names.filter((n) => n.text);
-  const isSameName = ({ text }, { fills: [full] }) => text.rest !== "" && full.rest === text.rest && (text.bare || (text.role && full.role));
-  /** "on-primary" is the text of "primary"; of "surface-primary" only when there is no "primary". */
-  const hasPlainFill = cached((text) => names.some((n) => !n.text && (isSameName(text, n) || shareRow(text.pairs[0], n.pairs[1]))));
-  /** Why the names pair when their states are left out. */
-  const reasonOf = (text, fill) => {
-    if (shareRow(text.noPairs[0], fill.noPairs[1])) return null;
-    if (isSameName(text, fill)) return "name";
-    if (shareRow(text.pairs[0], fill.pairs[1])) return "system";
-    const { rest, role } = text.text;
-    return rest && role && fill.fills.some((f, i) => i > 0 && f.rest === rest) && !hasPlainFill(text) ? "name" : null;
-  };
-  const hasOwnText = cached((fill) => texts.some((t) => !t.isPageText && reasonOf(t, fill)));
-  const reason = (textPath, fillPath) => {
-    const [text, fill] = [parse(textPath), parse(fillPath)];
-    if (!text.text || text === fill) return null;
-    const isSameState = text.state === fill.state;
-    const why = isSameState || !text.state ? reasonOf(text, fill) : null;
-    if (why && (isSameState || !texts.some((t) => t.state === fill.state && reasonOf(t, fill)))) return why;
-    return text.isPageText && fill.isPageFill && !hasOwnText(fill) ? "page" : null;
-  };
-  /** Does a name have a partner of its own ("button.ink" and "button.bg")? The text of the page has none. */
-  const isTaken = cached((path) => {
-    const name = parse(path);
-    return name.text ? !name.isPageText && names.some((n) => reasonOf(name, n)) : hasOwnText(name);
+  const parse = cached((key) => {
+    // "bg.dark" next to "bg.light" can be two modes of "bg" or two fills: "on-dark" is for the second reading.
+    const paths = key.split("\0").map((path) => withoutColorGroup(nameWords(path)));
+    const read = paths.map((words) => nameOf(prefix.length > 0 && prefix.every((w, i) => words[i] === w) ? withoutColorGroup(words.slice(prefix.length)) : words));
+    const { full, state } = read[0];
+    return { readings: [...new Set([...read, ...paths.map(nameOf)].map((r) => r.name))], state, isPageText: pageText.some((test) => test(full)), isPageFill: pageFill.some((test) => test(full)) };
   });
-  return { isText: (path) => parse(path).text !== null, isTaken, reason };
+  const get = (entry) => parse(`${baseOf(entry)}\0${entry.path}`);
+  const names = [...new Set(entries.map(get))];
+  const byName = new Map();
+  for (const n of names) for (const r of n.readings) (byName.get(r) ?? byName.set(r, []).get(r)).push(n);
+  const readings = [...byName.keys()];
+
+  const activeRows = rows.filter((row) => !row.when || readings.some((r) => row.when.some((test) => test(r.replace(/-(?:light|dark)$/, "")))));
+  const allFills = cached((pattern) => readings.filter(compile(pattern)).flatMap((r) => byName.get(r)));
+  const isTextOfRow = (row, { X, Y }) => !SETS.TEXT.includes(Y) && !(row.except && (LOOKS.includes(X) || SHADE_RE.test(X))) && !(row.only && !row.only.includes(X.replace(/-\d+$/, "").split("-").at(-1)));
+  const matchesOf = (text, row) => row.test.flatMap((test) => text.readings.map(test)).filter((m) => m && isTextOfRow(row, m));
+  /** What the rows give for a name as the text: for each row its fills, and the fills of `next`. */
+  const hits = cached((text) =>
+    activeRows.map((row) => {
+      const found = matchesOf(text, row);
+      return [row.fill, row.next ?? []].map((patterns) =>
+        found.flatMap((known) => patterns.flatMap((p) => (hasUnknown(p, known) ? allFills(p) : namesFor(p, known).flatMap((name) => byName.get(name) ?? [])))).filter((n) => n !== text)
+      );
+    })
+  );
+  const texts = new Set(names.filter((n) => activeRows.some((row) => !row.no && !row.possible && matchesOf(n, row).length > 0)));
+  /** A token that is itself the text of another one ("card-color" with "card-bg") is no fill. */
+  const isFill = cached((n) => !n.isPageText && !hits(n).some((found, i) => !activeRows[i].no && found.flat().length > 0));
+  /** The fills of a text, each "yes" or "next", when the states are left out. */
+  const fillsOf = cached((text) => {
+    const fills = new Map();
+    const found = hits(text).map((lists) => lists.map((list) => list.filter(isFill)));
+    activeRows.forEach((row, i) => {
+      const [first, next] = found[i];
+      if (row.no || row.possible) return;
+      for (const n of next) if (first.length === 0 || !fills.has(n)) fills.set(n, first.length === 0 ? "yes" : "next");
+      for (const n of first) fills.set(n, "yes");
+    });
+    if (fills.size === 0) for (const n of found.filter((_, i) => activeRows[i].possible).flat(2)) fills.set(n, "next");
+    for (const n of found.filter((_, i) => activeRows[i].no).flat(2)) fills.delete(n);
+    return fills;
+  });
+  const ownTexts = new Set();
+  for (const t of [...texts].filter((n) => !n.isPageText)) for (const [n, found] of fillsOf(t)) if (found === "yes") ownTexts.add(n);
+  const pair = (textEntry, fillEntry) => {
+    const [text, fill] = [get(textEntry), get(fillEntry)];
+    if (text === fill) return null;
+    const isSameState = text.state === fill.state;
+    let found = isSameState || !text.state ? fillsOf(text).get(fill) : null;
+    if (!isSameState && found && [...texts].some((t) => t.state === fill.state && fillsOf(t).get(fill) === "yes")) found = null;
+    return found === "yes" || (text.isPageText && fill.isPageFill && !ownTexts.has(fill)) ? "yes" : found ?? null;
+  };
+  const isTaken = (entry) => {
+    const name = get(entry);
+    return texts.has(name) && !name.isPageText ? [...fillsOf(name).values()].includes("yes") : ownTexts.has(name);
+  };
+  return { isText: (entry) => get(entry).isPageText || texts.has(get(entry)), isPageFill: (entry) => get(entry).isPageFill, isTaken, pair };
 }

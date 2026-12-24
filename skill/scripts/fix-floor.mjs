@@ -694,6 +694,68 @@ function hasJsxSelectorDynamicInterp(raw, baseOffset, blk, leadingWs = 0, jsStri
   return /\$\{/.test(stripCssCommentsInTemplatePreservingLines(chars.join("")));
 }
 
+/** `focus:ring-offset-2`, `focus:ring-inset`: draw nothing alone and move to `focus-visible:` with the ring of the list. */
+const isFocusRingPart = (tok) => {
+  const info = splitTailwindVariants(tok);
+  return info.focusKind === "focus" && info.relScope === null && /^ring-(?:offset-.|inset$)/i.test(splitTwTokenParts(tok).core);
+};
+const ringPartsLast = (tokens) => [false, true].flatMap((isPart) => tokens.filter((t) => isFocusRingPart(t.tok) === isPart));
+const getBlockOrder = (b) => (typeof b?.docBodyStart === "number" ? b.docBodyStart : typeof b?.bodyStart === "number" ? b.bodyStart : null);
+/** Tag, id and classes of the element that a selector styles, or null for a pseudo-element. `:is()` and `[…]` can be anything. */
+function subjectParts(branch) {
+  let subject = stripNotPseudo(extractSubjectSelector(branch));
+  if (/(?<!\\)::/.test(subject)) return null;
+  for (let before = ""; before !== subject; ) subject = (before = subject).replace(/(?<!\\):[\w-]+(?:\([^()]*\))?|\[[^\]]*\]/g, "");
+  const classes = subject.match(/\.(?:\\.|[\w-]|[^\x00-\x7f])+/g) ?? [];
+  return { tag: /^[a-z][\w-]*/i.exec(subject)?.[0].toLowerCase(), id: /#(?:\\.|[\w-])+/.exec(subject)?.[0], classes };
+}
+const isSameOrUnset = (a, b) => !a || !b || a === b;
+const OUTLINE_DECLS_RE = /(?<![\w-])outline(?:-[\w-]+)?\s*:[^;{}]*;?/gi;
+const focusStylesMemo = new WeakMap();
+/**
+ * True when another rule draws a focus style on an element that `blk` can match too (`button:focus-visible` with `.btn`),
+ * the element shows it today, and the ring that the fix would write for `blk` would replace it or come on top. The names
+ * do not say whether there is such an element, so the rule is listed.
+ */
+function hasOtherFocusStyle(blk, candidates, checker, externalBlocks) {
+  const { computeScopedSpecificity: specOf, compareSpecificity, compareLayerOrder } = checker;
+  if (!specOf || !compareSpecificity || !compareLayerOrder) return false;
+  const branchesOf = (b) => splitTopLevelCommas(b.resolvedSelector || b.selector || "").map((x) => x.trim()).filter(Boolean);
+  let styles = focusStylesMemo.get(candidates);
+  if (!styles) {
+    styles = candidates.flatMap((other) =>
+      other.inKeyframes || isDsafRing(other.body)
+        ? []
+        : branchesOf(other).filter((sel) => /(?<!\\):focus(?:-(?:visible|within))?(?![\w-])/i.test(stripNotPseudo(extractSubjectSelector(sel)))).flatMap((sel) => {
+            const parts = subjectParts(sel);
+            const isOutline = !hasVisibleFocusIndicator(other.body.replace(OUTLINE_DECLS_RE, ""), sel);
+            // An !important outline stays on top of the ring that the fix writes.
+            if (isOutline && /(?<![\w-])outline(?:-[\w-]+)?\s*:[^;{}]*!\s*important/i.test(other.body)) return [];
+            return parts && hasVisibleFocusIndicator(other.body, sel) ? [{ other, base: normFocusBaseKey(sel), parts, isOutline, spec: specOf(sel, other) }] : [];
+          })
+    );
+    focusStylesMemo.set(candidates, styles);
+  }
+  return branchesOf(blk).some((sel) => {
+    const own = subjectParts(sel);
+    if (!own) return false;
+    const base = normFocusBaseKey(sel); // Rules for the same selector are compared one by one where the ring is planned.
+    const reset = specOf(sel, blk);
+    const isFocus = /(?<!\\):focus(?:-visible)?(?![\w-])/i.test(stripNotPseudo(sel));
+    const ring = isFocus ? reset : [reset[0], reset[1] + 1, reset[2]];
+    return styles.some(({ other, base: otherBase, parts, isOutline, spec }) => {
+      if (other === blk || otherBase === base || !isSameOrUnset(own.tag, parts.tag) || !isSameOrUnset(own.id, parts.id)) return false;
+      if (!own.classes.every((c) => parts.classes.includes(c)) && !parts.classes.every((c) => own.classes.includes(c))) return false;
+      if (!isOutline) return true;
+      if (compareLayerOrder(other, blk) !== 0) return false;
+      const isLater = !externalBlocks.has(other) && getBlockOrder(other) > getBlockOrder(blk);
+      const overReset = compareSpecificity(spec, reset) || (isLater ? 1 : -1);
+      const overRing = compareSpecificity(spec, ring) || (isLater ? 1 : -1);
+      return overReset > 0 && overRing < 0;
+    });
+  });
+}
+
 function preScanDirectPatchedFvBlocks({
   sliceText,
   raw,
@@ -702,6 +764,7 @@ function preScanDirectPatchedFvBlocks({
   cleanComments,
   blocks,
   allCandidateBlocks,
+  externalBlocks,
   isSelectorSafeForOutlineNone,
   isJsxStyle = false,
   jsStringSpans = [],
@@ -754,7 +817,7 @@ function preScanDirectPatchedFvBlocks({
         const [mAbs, rEnd] = mapSliceRangeToRaw(effMeta, preBlk.bodyStart + om.index, relEnd);
         return /\$\{/.test(raw.slice(mAbs, rEnd));
       });
-    if (hasDynOutline) continue;
+    if (hasDynOutline || hasOtherFocusStyle(preBlk, allCandidateBlocks, isSelectorSafeForOutlineNone, externalBlocks)) continue;
     const preResBases = new Set(
       preResBrs
         .flatMap((b) =>
@@ -888,7 +951,6 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
   const extBlocksArr = Array.isArray(externalCssBlocks) ? externalCssBlocks : [];
   const allCandidateBlocks = extBlocksArr.length > 0 ? [...new Set([...docCandidateBlocks, ...extBlocksArr])] : docCandidateBlocks;
   const isSelectorSafeForOutlineNone = typeof opts.checker === "function" ? opts.checker : createFocusSafetyChecker(blocks, externalCssBlocks);
-  const getBlockOrder = (b) => (typeof b?.docBodyStart === "number" ? b.docBodyStart : typeof b?.bodyStart === "number" ? b.bodyStart : null);
   const normBaseKey = normFocusBaseKey;
   const condCovers = focusCondCovers;
   const externalBlockSet = new Set(extBlocksArr);
@@ -949,6 +1011,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       cleanComments,
       blocks,
       allCandidateBlocks,
+      externalBlocks: externalBlockSet,
       isSelectorSafeForOutlineNone,
       isJsxStyle: Boolean(opts.isJsxStyle),
       jsStringSpans: opts.jsStringSpans || [],
@@ -1228,6 +1291,15 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       continue;
     }
 
+    if (hasOtherFocusStyle(blk, allCandidateBlocks, isSelectorSafeForOutlineNone, externalBlockSet)) {
+      skipped.push({
+        line: ruleLine,
+        ruleId: "dsaf/no-outline-none-naked",
+        reason: "another rule has a focus style that may be for the same element — check which one the element shows",
+      });
+      continue;
+    }
+
     const [, blockEndAbs] = mapSliceRangeToRaw(sliceMeta, blk.bodyEnd, blk.bodyEnd + 1);
     const replaceFocusOutsideNot = (sel, repSuffix) => {
       const str = String(sel || "");
@@ -1366,7 +1438,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
           break;
         }
         const targetFv = replaceBranchFocus(br, ":focus-visible");
-        rewrittenBranches.push(replaceBranchFocus(br, ":focus:not(:focus-visible)"));
+        rewrittenBranches.push(replaceBranchFocus(br, ":focus:where(:not(:focus-visible))"));
         focusVisibleSelectors.push(targetFv);
         plainFocusFvTargets.add(targetFv);
       } else if (!/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(br))) {
@@ -1685,10 +1757,10 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
         findingCount: 1,
         summary:
           effectiveMissingFv.length === 0
-            ? `Scope outline suppression to :focus:not(:focus-visible) (existing ${uniqueFv.join(", ")} preserved)`
+            ? `Scope outline suppression to :focus:where(:not(:focus-visible)) (existing ${uniqueFv.join(", ")} preserved)`
             : effectiveMissingFv.length < uniqueFv.length
-            ? `Scope outline suppression to :focus:not(:focus-visible) and add ${effectiveMissingFv.join(", ")}`
-            : `Scope outline suppression to :focus:not(:focus-visible) and add ${uniqueFv.join(", ")}`,
+            ? `Scope outline suppression to :focus:where(:not(:focus-visible)) and add ${effectiveMissingFv.join(", ")}`
+            : `Scope outline suppression to :focus:where(:not(:focus-visible)) and add ${uniqueFv.join(", ")}`,
       });
     }
     if (effectiveMissingFv.length > 0) {
@@ -1973,13 +2045,13 @@ function cssItems(css) {
 const UNQUOTED_URL_RE = /url\(\s*(?!["'\s])[^)\n]*\)/iy;
 /** The branches of a selector without what DSAF inserts, with the names of pseudo-classes in one spelling (`:FOCUS`). */
 const plainBranches = (sel) =>
-  splitTopLevelCommas(stripHoverGuard(sel).replace(/(?<!\\):[\w-]+/g, (name) => name.toLowerCase()).replace(/(?<!\\):focus:not\(:focus-visible\)/g, ":focus")).map(normSelector);
+  splitTopLevelCommas(stripHoverGuard(sel).replace(/(?<!\\):[\w-]+/g, (name) => name.toLowerCase()).replace(/(?<!\\):focus(?::not\(:focus-visible\)|:where\(:not\(:focus-visible\)\))/g, ":focus")).map(normSelector);
 const focusKey = (branch) => branch.replace(/(?<!\\):focus(?:-visible)?(?![\w-])/g, "");
 const declPropOf = (item) => /^[\w-]+(?=\s*:)/.exec(item.text)?.[0].toLowerCase() ?? "";
 
 /**
  * True when the CSS `after` has the rules of `before` in the same order, each with the same selector branches (apart from
- * the forms that DSAF writes: the hover guard, `:focus:not(:focus-visible)`), and every declaration that no patch
+ * the forms that DSAF writes: the hover guard, `:focus:where(:not(:focus-visible))`), and every declaration that no patch
  * targets. Only a rule that draws a focus ring for the rule before it may be new (`rings`: the selectors of those).
  */
 function keepsCssRules(before, after, isTargeted, rings) {
@@ -2278,6 +2350,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         cleanComments,
         blocks: cssBlocks,
         allCandidateBlocks,
+        externalBlocks: new Set(externalCssBlocks),
         isSelectorSafeForOutlineNone: targetChecker,
         isJsxStyle: Boolean(slice.isJsxStyle),
         jsStringSpans: slice.jsStringSpans || [],
@@ -2417,8 +2490,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             const allBlockTokens = applyMatches.flatMap((entry) => scanTwTokensWithOffsets(entry.appText).map((x) => x.tok));
             const hasFvSib = allBlockTokens.some((t) => splitTailwindVariants(t).focusKind === "focus-visible");
             if (!hasFvSib) {
-              for (const { tok, index } of appTokens) {
-                if (!isTwKeyboardOnlyFocusToken(tok, false)) continue;
+              let hasRing = false;
+              for (const { tok, index } of ringPartsLast(appTokens)) {
+                const isPart = isFocusRingPart(tok);
+                if (isPart ? !hasRing : !isTwKeyboardOnlyFocusToken(tok, false)) continue;
                 const parts = splitTwTokenParts(tok);
                 if (!parts.valid || !/^(?:inset-)?ring(?:-|$)/i.test(parts.core)) continue;
                 const varSegs = splitTwColonSegmentsRaw(tok.slice(0, Math.max(0, parts.coreStart - 1)));
@@ -2427,14 +2502,16 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                 const fRel = focSeg.seg.search(/focus/i);
                 const [fStart, fEnd] = mapAppRange(index + focSeg.start + fRel, index + focSeg.start + fRel + 5);
                 const ln = offsetToLine(cleanComments, fStart);
-                if (!focKeyLines.has(ln)) continue;
+                if (!isPart && !focKeyLines.has(ln)) continue;
                 if (raw.slice(fStart, fEnd).toLowerCase() === "focus") {
+                  hasRing = true;
                   edits.push({
                     start: fStart,
                     end: fEnd,
                     replacement: "focus-visible",
                     ruleId: "dsaf/focus-outline-keyboard-only",
                     line: ln,
+                    ...(isPart ? { findingCount: 0 } : {}),
                     summary: `Replace @apply ${tok} focus: with focus-visible:`,
                   });
                 }
@@ -2778,8 +2855,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         }
         if (!isUnguarded) continue;
         const rawSelSlice = raw.slice(selStartAbs, selEndAbs);
-        // The guard also holds for the rules nested in this one (`&:hover { .tip { … } }`).
-        const inner = cssBlocks.filter((b) => b.bodyStart > blk.bodyStart && b.bodyEnd < blk.bodyEnd);
+        // The guard also holds for the rules nested in this one (`&:hover { .tip { … } }`). Braces in a value are no rule:
+        // `color: {{ c }}`, `color: {% block c %}…`, `--x: { … }`.
+        const inner = cssBlocks.filter((b) => b.bodyStart > blk.bodyStart && b.bodyEnd < blk.bodyEnd && /[^\s:]\s*$/.test(b.selector || "") && !/^%/.test(b.body || ""));
         if (![blk, ...inner].every((b) => stylesHoveredControl(b.resolvedSelector || b.selector || ""))) {
           skipped.push({
             line: hdrLine,
@@ -2996,8 +3074,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           localToks.some((x) => splitTailwindVariants(x.tok).focusKind === "focus-visible") ||
           sibToks.some((t) => splitTailwindVariants(t).focusKind === "focus-visible");
         if (hasFvSib) continue;
-        for (const { tok, index } of localToks) {
-          if (!isTwKeyboardOnlyFocusToken(tok, false)) continue;
+        let hasRing = false;
+        for (const { tok, index } of ringPartsLast(localToks)) {
+          const isPart = isFocusRingPart(tok);
+          if (isPart ? !hasRing : !isTwKeyboardOnlyFocusToken(tok, false)) continue;
           const parts = splitTwTokenParts(tok);
           if (!parts.valid || !/^(?:inset-)?ring(?:-|$)/i.test(parts.core)) continue;
           const varSegs = splitTwColonSegmentsRaw(tok.slice(0, Math.max(0, parts.coreStart - 1)));
@@ -3010,15 +3090,17 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const absFEnd = span.contentStart + rawFEnd;
           if (seenFocKey.has(absFStart)) continue;
           const ln = offsetToLine(nonStyleClean, absFStart);
-          if (!focKeyLines.has(ln)) continue;
+          if (!isPart && !focKeyLines.has(ln)) continue;
           if (raw.slice(absFStart, absFEnd).toLowerCase() !== "focus") continue;
           seenFocKey.add(absFStart);
+          hasRing = true;
           edits.push({
             start: absFStart,
             end: absFEnd,
             replacement: "focus-visible",
             ruleId: "dsaf/focus-outline-keyboard-only",
             line: ln,
+            ...(isPart ? { findingCount: 0 } : {}),
             summary: `Replace ${tok} focus: with focus-visible:`,
           });
         }

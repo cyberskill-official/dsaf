@@ -9485,8 +9485,8 @@ export function runSelfTest({
   });
 
   section("r14-tokens-71", () => {
-    // R14-tokens-71: a pair counts when its names are the same without the word for "text", the word for "fill" and the
-    // words for "normal". All colors are equal, so each pair that counts fails, and no other pair may.
+    // R14-tokens-71: a pair counts when a row of lib/contrast-pairs.mjs has both names. All colors are equal, so each pair
+    // that counts fails, and no other pair may.
     const failing = (names) => {
       const color = { $type: "color" };
       for (const path of names) {
@@ -9505,9 +9505,9 @@ export function runSelfTest({
       brandForeground1 brandForeground2 brandBackground brandBackground2 = brandForeground2 > brandBackground2
       accent-1-foreground accent accent-1-bg = accent-1-foreground > accent-1-bg
       accent-foreground accent-1 accent-2 accent-12 =
-      accent-fg accent-solid accent =
+      accent-fg accent-solid accent = accent-fg > accent
       red.fg red.contrast red.solid red.subtle = red.contrast > red.solid, red.fg > red.subtle
-      danger-text danger bg = danger-text > bg
+      danger-text danger bg =
       success-content-color success-background-color =
       card-title card-bg card-title-bg = card-title > card-bg
       text.primary bg.primary text.secondary bg.secondary =
@@ -9532,6 +9532,51 @@ export function runSelfTest({
       const [names, want] = line.split("=").map((part) => part.trim());
       assert.deepEqual(failing(names.split(" ")), want ? want.split(", ").sort() : [], `R14-tokens-71: ${names}`);
     }
+  });
+
+  section("r14-tokens-75", () => {
+    // R14-tokens-75: the inputs of a review of the contrast pairs: token names and values, then the pairs that gate, then the possible ones.
+    const contrastOf = (names) => {
+      const list = names.split(", ").map((n) => ({ path: n.split(" ")[0], value: n.split(" ")[1], type: "color" }));
+      return analyzeDtcgModesAndContrast(list).contrast;
+    };
+    const pairNames = (pairs) => [...new Set(pairs.map((p) => `${p.fg} > ${p.bg}`))].sort();
+    for (const [names, want, possible = []] of [
+      ["alert.bg #ffffff, alert.text #1f2937, alert.danger.bg #b91c1c, alert.danger.text #ffffff, alert.success.bg #166534, alert.success.text #ffffff", []],
+      ["tag.bg #ffffff, tag.text #1f2937, tag.danger.bg #b91c1c, tag.danger.text #ffffff, tag.success.bg #166534, tag.success.text #ffffff", []],
+      ["color.text.on-dark #ffffff, color.text.on-light #111111, color.bg.dark #9ca3af, color.bg.light #ffffff", ["color.text.on-dark > color.bg.dark"]],
+      ["text.on-dark #ffffff, text.on-light #111111, surface.dark #9ca3af, surface.light #ffffff", ["text.on-dark > surface.dark"]],
+      ["color.link.text.default #93c5fd, color.text.default #111111, color.bg.default #ffffff", ["color.link.text.default > color.bg.default"]],
+      ["text.color #334155, content.background #ffffff, content.color #e2e8f0, button.bg #1d4ed8, button.color #ffffff", ["content.color > content.background"]],
+      ["caption-color #777777, caption-bg #ffffff, table-heading-color #888888, table-heading-bg #ffffff", ["caption-color > caption-bg", "table-heading-color > table-heading-bg"]],
+      ["body.color #212529, body.bg #ffffff, card.bg #ffffff, card.color #212529, card.title-color #111827, card.border-color #6b7280", []],
+      ["primary.color #777777, primary.contrast.color #ffffff", ["primary.contrast.color > primary.color"]],
+      [
+        "background #FFFFFF, surface #FFFFFF, surface-bright #FFFFFF, surface-light #EEEEEE, surface-variant #424242, on-surface-variant #EEEEEE, primary #1867C0, on-primary #FFFFFF, error #B00020, on-background #000000, on-surface #000000",
+        [],
+      ],
+      [
+        "success #15803d, success-foreground #ffffff, success-bg #dcfce7, warning #fbbf24, warning-foreground #451a03, warning-bg #78350f",
+        [],
+        ["success-foreground > success-bg", "warning-foreground > warning-bg"],
+      ],
+      ["card.bg #ffffff, card.text #111111, card.text2 #999999", [], ["card.text2 > card.bg"]],
+    ]) {
+      const { failingPairs, possiblePairs } = contrastOf(names);
+      assert.deepEqual([pairNames(failingPairs), pairNames(possiblePairs)], [want, possible], `R14-tokens-75: ${names}`);
+    }
+    // Punctuation of code is measured on the page, also when "color" is a group.
+    for (const names of ["color.syntax.punctuation #999999, color.bg.page #ffffff, color.text.default #111111", "color-background #ffffff, color-code-punctuation #999999"]) {
+      const { syntaxPunctuation } = contrastOf(names).roleMatrix;
+      assert.equal(syntaxPunctuation.failures, 1, `R14-tokens-75: ${names}`);
+    }
+    // A declared pair is judged from both sides, and the names say which one is the text.
+    const declare = (value, target) => ({ $value: value, ...(target ? { $extensions: { "world.cyberskill.dsaf": { contrastWith: [target] } } } : {}) });
+    const declared = (color) => analyzeDtcgModesAndContrast({ color: { $type: "color", ...color } }).contrast.failingPairs.map((p) => `${p.fg} > ${p.bg} ${p.wcagRatio}`);
+    for (const [onFill, onText] of [["{color.label.x}"], [undefined, "{color.bg.chip}"]]) {
+      assert.deepEqual(declared({ bg: { chip: declare("#ffffff", onFill) }, label: { x: declare("#00000066", onText) } }), ["color.label.x > color.bg.chip 2.84"], "R14-tokens-75: declared pair");
+    }
+    assert.deepEqual(declared({ bg: { chip: declare("#00000010") }, label: { x: declare("#999999", "{color.bg.chip}") } }), ["color.label.x > color.bg.chip 2.47"], "R14-tokens-75: a transparent surface is not dropped");
   });
 
   section("r14-tokens-62", () => {

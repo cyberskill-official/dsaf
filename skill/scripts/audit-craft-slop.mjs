@@ -885,15 +885,19 @@ export function evaluateTypographyCraft(snapshot = {}) {
         ch = nonFinal.reduce((acc, n) => acc + n, 0) / nonFinal.length;
       }
       if (ch === null) {
-        const wPx = toPx(item.widthPx ?? item.width);
+        let wPx = toPx(item.widthPx ?? item.width);
         const fs = toPx(item.fontSize);
+        // Lines that fill the width of the box and not its height run down (`writing-mode: vertical-rl`): the height is their length.
+        const [hPx, lh] = [toPx(item.height), toPx(item.lineHeight)];
+        const lines = (lineCount ?? 0) * (lh ?? 0);
+        if (wPx && hPx && lines > 0 && Math.abs(wPx - lines) < lh / 2 && Math.abs(hPx - lines) >= lh) wPx = hPx;
         if (wPx && fs) ch = wPx / (0.52 * fs);
       }
       if (ch === null) continue;
-      // Measured on the page: a wide box with short text in it, or lines that end where the author broke them.
+      // Measured on the page: a wide box with short text in it, lines longer than the box is wide, or lines that end where the author broke them.
       const longest = toFiniteNumber(item.longestLineChars);
       const tooWide = ch > 80 && (longest === null || longest > 80) && (text.length >= 85 || item.charsPerLine !== undefined || item.measureCh !== undefined || (lineCount ?? 0) >= 2);
-      const tooNarrow = ch < 35 && item.isWrapped !== false && ((lineCount !== null && lineCount >= 2) || text.length >= 60 || (lineCount === null && text.length === 0 && (item.charsPerLine !== undefined || item.measureCh !== undefined)));
+      const tooNarrow = ch < 35 && (longest === null || longest < 35) && item.isWrapped !== false && ((lineCount !== null && lineCount >= 2) || text.length >= 60 || (lineCount === null && text.length === 0 && (item.charsPerLine !== undefined || item.measureCh !== undefined)));
       if (tooWide || tooNarrow) {
         const label = String(item.label || tag || "prose").slice(0, 40);
         pushFinding(

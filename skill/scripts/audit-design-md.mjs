@@ -1235,6 +1235,8 @@ function normalizeTokenSlug(rawLabel) {
     .replace(/^-+|-+$/g, "");
 }
 
+const tableCells = (line) => line.trim().replace(/^\||\|$/g, "").split("|");
+
 function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
   const lines = String(bodyText || "").split("\n");
   const apgHeading = headings.find((h) => /agent\s+prompt\s+guide/i.test(h.title));
@@ -1254,6 +1256,9 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
   // table of a color section. The table ends at the first line that is not a `|` row.
   const tableDuplicates = [];
   const tableSeen = new Map();
+  // The column of a table that has the dark value, when its first row names one ("| Role | Light | Dark |").
+  let darkColumn = -1;
+  let isInTable = false;
 
   const recordInferredColor = (role, hex, lineNo) => {
     if (!role) return;
@@ -1275,7 +1280,14 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
     const lineNo = bodyStartLine + i;
     const inApg = Boolean(apgHeading && i >= apgHeading.startIdx && i < apgHeading.endIdx);
     const inSection = inApg || inColorOrGuideSection(i);
-    if (!/^\s*\|/.test(rawLine)) tableSeen.clear();
+    if (!/^\s*\|/.test(rawLine)) {
+      tableSeen.clear();
+      isInTable = false;
+      darkColumn = -1;
+    } else if (!isInTable) {
+      isInTable = true;
+      darkColumn = tableCells(rawLine).findIndex((cell, at) => at > 0 && /^dark(?:[ _-]?(?:mode|theme|value|hex))?$/i.test(cleanMarkdownLabel(cell)));
+    }
 
     // Dimension tokens inside Markdown bullets/code (e.g. - `spacing-md`: `16px` or - `rounded-md`: `8px`)
     if (rawLine.length <= 4096 && rawLine.includes(":")) {
@@ -1299,22 +1311,28 @@ function extractHexTokensFromMarkdown(bodyText, bodyStartLine, headings) {
     }
     INLINE_HEX_RE.lastIndex = 0;
 
-    // 1. Table row: | Role | #hex | ... |
-    const tableM = /^\s*\|([^|]+)\|([^|]+)\|/.exec(rawLine);
-    if (tableM && INLINE_HEX_RE.test(tableM[2])) {
-      INLINE_HEX_RE.lastIndex = 0;
-      const hex = tableM[2].match(INLINE_HEX_RE)[0];
-      const label = cleanMarkdownLabel(tableM[1]);
-      const role = classifySemanticColorRole(label);
-      const item = { label, role, hex, line: lineNo, section: inApg ? "Agent Prompt Guide" : "markdown" };
-      extractedColors.push(item);
-      if (inApg) agentPromptGuideColors.push(item);
-      if (inSection && role) recordInferredColor(role, hex, lineNo);
-      const tableKey = label.toLowerCase();
-      if (inSection && tableKey) {
-        const first = tableSeen.get(tableKey);
-        if (!first) tableSeen.set(tableKey, { line: lineNo, hex });
-        else if (first.hex.toLowerCase() !== hex.toLowerCase()) tableDuplicates.push({ label, line: lineNo, hex, firstLine: first.line, firstHex: first.hex });
+    // 1. Table row: | Role | #hex | ... |, and | Role | #hex | #hex | with a "Dark" column
+    const hexOf = (cell) => String(cell ?? "").match(INLINE_HEX_RE)?.[0];
+    const cells = darkColumn === -1 ? (/^\s*\|([^|]+)\|([^|]+)\|/.exec(rawLine) ?? []).slice(1) : tableCells(rawLine);
+    const lightHex = darkColumn === -1 ? hexOf(cells[1]) : cells.slice(1).filter((_, at) => at + 1 !== darkColumn).map(hexOf).find(Boolean);
+    const darkHex = darkColumn === -1 ? undefined : hexOf(cells[darkColumn]);
+    if (lightHex || darkHex) {
+      const name = cleanMarkdownLabel(cells[0]);
+      for (const [hex, isDark] of [[lightHex, false], [darkHex, true]]) {
+        if (!hex) continue;
+        const label = isDark ? `${name} (dark)` : name;
+        const ownRole = classifySemanticColorRole(name);
+        const role = isDark && ownRole && !ownRole.startsWith("dark.") ? `dark.${ownRole}` : ownRole;
+        const item = { label, role, hex, line: lineNo, section: inApg ? "Agent Prompt Guide" : "markdown" };
+        extractedColors.push(item);
+        if (inApg) agentPromptGuideColors.push(item);
+        if (inSection && role) recordInferredColor(role, hex, lineNo);
+        const tableKey = label.toLowerCase();
+        if (inSection && name) {
+          const first = tableSeen.get(tableKey);
+          if (!first) tableSeen.set(tableKey, { line: lineNo, hex });
+          else if (first.hex.toLowerCase() !== hex.toLowerCase()) tableDuplicates.push({ label, line: lineNo, hex, firstLine: first.line, firstHex: first.hex });
+        }
       }
       continue;
     }
@@ -1736,7 +1754,8 @@ function buildModeColorEntries(colorsObj, keyLineMap) {
 
   const modes = [{ mode: "light", map: effLight }];
   if (darkEntries.size > 0) {
-    modes.push({ mode: "dark", map: darkEntries });
+    // What dark does not set, it takes from the entries without a mode, as the exports write it.
+    modes.push({ mode: "dark", map: darkEntries, inherited: defaultEntries });
   }
   return modes;
 }
@@ -1833,8 +1852,10 @@ function evaluateContrastPairs(parsed) {
     const mode = bucket.mode;
     const baseFallbackBg = mode === "dark" ? [11, 17, 32] : [255, 255, 255];
     for (const spec of SEMANTIC_PAIR_SPECS) {
-      const fg = lookupColorCandidate(bucket.map, spec.fgCandidates, mode);
-      const bg = lookupColorCandidate(bucket.map, spec.bgCandidates, mode);
+      const [ownFg, ownBg] = [spec.fgCandidates, spec.bgCandidates].map((candidates) => lookupColorCandidate(bucket.map, candidates, mode));
+      if (!ownFg && !ownBg) continue; // Two inherited colors are a pair of the light mode.
+      const fg = ownFg ?? lookupColorCandidate(bucket.inherited ?? new Map(), spec.fgCandidates, mode);
+      const bg = ownBg ?? lookupColorCandidate(bucket.inherited ?? new Map(), spec.bgCandidates, mode);
       if (!fg || !bg || fg.invalid || bg.invalid) continue;
       if (fg.key === bg.key) continue;
       const sig = `${mode}|${spec.name}|${fg.key}|${bg.key}`;
@@ -1884,6 +1905,7 @@ function evaluateComponentContrastPairs(parsed) {
   const comps = parsed.components;
   if (!comps || typeof comps !== "object" || Array.isArray(comps)) return checks;
   const rawComps = parsed.rawFrontmatter?.components && typeof parsed.rawFrontmatter.components === "object" ? parsed.rawFrontmatter.components : {};
+  const darkColors = buildModeColorEntries(parsed.colors, parsed.keyLineMap).find((b) => b.mode === "dark")?.map;
   for (const [name, props] of Object.entries(comps)) {
     if (!props || typeof props !== "object" || Array.isArray(props)) continue;
     const unwrapPropColor = (p) => {
@@ -1902,10 +1924,15 @@ function evaluateComponentContrastPairs(parsed) {
     const rawProps = rawComps && hasOwn(rawComps, name) && rawComps[name] && typeof rawComps[name] === "object" ? rawComps[name] : {};
     const fgRef = typeof rawProps[fgProp] === "string" && /^\{[^}]+\}$/.test(rawProps[fgProp].trim()) ? rawProps[fgProp].trim() : null;
     const bgRef = typeof rawProps[bgProp] === "string" && /^\{[^}]+\}$/.test(rawProps[bgProp].trim()) ? rawProps[bgProp].trim() : null;
-    const modes = /\blight-dark\s*\(/i.test(`${fgRaw} ${bgRaw}`) ? ["light", "dark"] : ["default"];
+    // `{colors.primary}` is `dark.primary` in dark mode; a color that dark does not set stays.
+    const darkOf = (ref) => darkColors?.get(/^\{colors\.([^}]+)\}$/.exec(ref ?? "")?.[1].trim().toLowerCase());
+    const [darkFg, darkBg] = [fgRef, bgRef].map(darkOf);
+    const modes = [/\blight-dark\s*\(/i.test(`${fgRaw} ${bgRaw}`) ? "light" : "default"];
+    if ((modes[0] === "light" || darkFg || darkBg) && !darkFg?.problem && !darkBg?.problem) modes.push("dark");
     for (const mode of modes) {
-      const fgRgba = parseCssColorToRgba(fgRaw, mode === "default" ? null : mode);
-      const bgRgba = parseCssColorToRgba(bgRaw, mode === "default" ? null : mode);
+      const isDark = mode === "dark";
+      const fgRgba = parseCssColorToRgba((isDark && darkFg?.raw) || fgRaw, mode === "default" ? null : mode);
+      const bgRgba = parseCssColorToRgba((isDark && darkBg?.raw) || bgRaw, mode === "default" ? null : mode);
       if (!fgRgba || !bgRgba) continue;
       const baseFallbackBg = mode === "dark" ? [11, 17, 32] : [255, 255, 255];
       const bgRgb = compositeOver(bgRgba, baseFallbackBg);

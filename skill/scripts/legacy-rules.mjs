@@ -47,7 +47,7 @@ export const LEGACY_RULES = [
     tier: "floor",
     defaultLevel: "error",
     shortDescription: "Semantic text/surface token pair fails WCAG 2.2 AA (4.5:1).",
-    help: "Adjust light/dark semantic token contrast to >= 4.5:1. A pair counts when its names or a declaration show it is used: the same name for both without the words for text, fill and the normal state (card-foreground on card), a pair of a known system, text for the page on the page or a plain surface, or $extensions \"world.cyberskill.dsaf\".contrastWith.",
+    help: "Adjust light/dark semantic token contrast to >= 4.5:1. A pair counts when its names or a declaration show it is used: a row of the pair table in docs/design-system-auditing.md matches both (card-foreground on card, page text on the page or a plain surface), or they are declared under $extensions \"world.cyberskill.dsaf\".contrastWith.",
     basis: "wcag-failure",
     standards: [{ spec: "WCAG 2.2", sc: "1.4.3", level: "AA" }],
     rationale: "Text drawn with this semantic text/surface token pair is below 4.5:1, so low-vision users cannot read it wherever the pair is used.",

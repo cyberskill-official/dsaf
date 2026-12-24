@@ -58,6 +58,7 @@ export const FIX_TABLE = [
     [
       ["Any other `!important` reset (`.e { outline: none !important; }`, or next to other declarations)", [css(".e { outline: none !important; }"), css(".e:focus { outline: none !important; color: red; }")]],
       ["a reset that a later focus rule keeps", [css(".b { outline: none; }\n.a .b:focus { outline: 0; background: #eee; }")]],
+      ["a reset for an element that may show the focus style of another rule (`button:focus-visible` with `.btn`)", [css("button:focus-visible { outline: 3px solid lime; }\n.btn { outline: none; }"), css("button:focus-visible { box-shadow: 0 0 0 3px lime; }\n.btn { outline: none; }")]],
       [CSS_IN_JS, [jsx('<button style={{ outline: "none" }}>x</button>'), styled("outline: none;")]],
     ],
   ],
@@ -76,7 +77,7 @@ export const FIX_TABLE = [
   ],
   [
     ["focus-outline-keyboard-only"],
-    [["Tailwind `focus:ring-*` classes, also with `@apply` (rewritten to `focus-visible:`)", [...classes("focus:ring-2"), css(".b { @apply focus:ring-2; }")]]],
+    [["Tailwind `focus:ring-*` classes, also with `@apply` (rewritten to `focus-visible:`, with the `focus:ring-offset-*` and `focus:ring-inset` next to them)", [...classes("focus:ring-2"), ...classes("focus:ring-2 focus:ring-offset-2"), css(".b { @apply focus:ring-2; }")]]],
     [["CSS `:focus` rules", [css(".b:focus { outline: 2px solid red; }")]], ["other `focus:` utilities", classes("focus:outline-2")]],
   ],
   [

@@ -47,7 +47,7 @@ import { oracleCases, truthOf } from "./a11y-pages.mjs";
 import { budgetMs } from "../../skill/scripts/timing-budget-selftest.mjs";
 import { cases as a11yTable } from "./a11y-table.mjs";
 import "./baseline-scope.mjs";
-import { PUBLISHED, docsTables, publishedPairs } from "./contrast-pairs.mjs";
+import { PUBLISHED, docsTables, publishedPairs, wrongPairs } from "./contrast-pairs.mjs";
 import { docsTable as fixTable, wrongStatements } from "./fix-table.mjs";
 
 process.env.DSAF_PROFILE = "strict";
@@ -264,6 +264,12 @@ test("fix-table.mjs: each statement of the table of fixes in docs/getting-starte
   const from = docs.indexOf("| Rule | Patched | Listed as manual |");
   assert.equal(docs.slice(from, docs.indexOf("\n\n", from)), fixTable(), "node tests/rules/fix-table.mjs prints the table");
   assert.deepEqual(wrongStatements(), []);
+});
+
+test("contrast-pairs.mjs: names made from every row are a pair, and with one other word they are none", () => {
+  const { count, wrong } = wrongPairs();
+  assert.ok(count > 40000, `${count} cases`);
+  assert.deepEqual(wrong.slice(0, 20), []);
 });
 
 for (const set of PUBLISHED) {
