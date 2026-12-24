@@ -1818,8 +1818,10 @@ const HOVER_GUARD_SUMMARY = `Guard CSS :hover selector with ${HOVER_GUARD}`;
  * `enabled:` raises the specificity of a hover class, so it can override the pressed or focus style of a rule in another
  * file or package, and it never matches a link. No proof in one file covers that, so these classes are listed, never edited.
  */
-const twHoverAdvice = (toks) => {
+const disabledHoverAdvice = (list) => `${[...new Set(list)].join(", ")} changes a disabled control on hover: give it the look that the disabled control has at rest, or remove it`;
+const twHoverAdvice = (toks, reactions = []) => {
   const list = [...new Set(toks)];
+  if (reactions.length > 0) return [...(list.length > 0 ? [twHoverAdvice(toks)] : []), disabledHoverAdvice(reactions)].join("; ");
   return `dsaf fix does not edit hover: classes, because enabled: can override the pressed and focus styles of other rules: write ${list.map((t) => t.replace(/hover(?=:)/i, "enabled:hover")).join(" ")} instead of ${list.join(" ")} on an element that can be disabled, and check these states`;
 };
 
@@ -2215,10 +2217,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const docHasDisabledCss =
     hoverDisLines.size > 0 &&
     parsedSlices.some((p) => p.cssBlocks.some((b) => !b.inKeyframes && isCssDisabledSelector(b.resolvedSelector || b.selector, false)));
-  const hoverDisabledCoverage = docHasDisabledCss ? createHoverDisabledCoverage(allDocBlocks) : null;
   const hoverPointerOffSubjects = docHasDisabledCss
     ? collectCssDisabledPointerOffSubjects([...parsedSlices.flatMap((p) => p.cssBlocks), ...(externalCssBlocks || [])])
     : null;
+  const hoverDisabledCoverage = docHasDisabledCss ? createHoverDisabledCoverage(allDocBlocks, hoverPointerOffSubjects) : null;
   const allUnscopedDocBlocks = parsedSlices.filter((p) => !p.slice.isScoped && !p.slice.isBlockIsolatedScope).flatMap((p) => p.cssBlocks);
   const allScopedDocBlocks = parsedSlices.filter((p) => p.slice.isScoped && !p.slice.isBlockIsolatedScope).flatMap((p) => p.cssBlocks);
   const unscopedChecker = createFocusSafetyChecker(allUnscopedDocBlocks, externalCssBlocks);
@@ -2448,13 +2450,14 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
               }
             }
             const hovRes = analyzeTwHoverDisabledTokens(allBlkTokenItems.map((x) => x.tok));
-            if (hovRes.unguardedHoverIndexes.length > 0 && amIdx === 0) {
-              const firstBad = allBlkTokenItems[hovRes.unguardedHoverIndexes[0].tokenIndex];
+            const badHover = [...hovRes.unguardedHoverIndexes, ...hovRes.reactionIndexes];
+            if (badHover.length > 0 && amIdx === 0) {
+              const firstBad = allBlkTokenItems[badHover[0].tokenIndex];
               if (firstBad && hoverDisLines.has(firstBad.line)) {
                 skipped.push({
                   line: firstBad.line,
                   ruleId: "dsaf/no-hover-on-disabled",
-                  reason: twHoverAdvice(hovRes.unguardedHoverIndexes.map((x) => allBlkTokenItems[x.tokenIndex].tok)),
+                  reason: twHoverAdvice(hovRes.unguardedHoverIndexes.map((x) => allBlkTokenItems[x.tokenIndex].tok), hovRes.reactionIndexes.map((x) => allBlkTokenItems[x.tokenIndex].tok)),
                 });
               }
             }
@@ -2753,7 +2756,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       for (const blk of cssBlocks) {
         if (blk.inKeyframes || blk.inStartingStyle) continue;
         const effSel = blk.resolvedSelector || blk.selector || "";
-        if (!isCssControlHoverWithoutDisabledGuard(effSel, docHasDisabledCss, hoverPointerOffSubjects) || hoverDisabledCoverage?.(blk, effSel)) continue;
+        const isUnguarded = isCssControlHoverWithoutDisabledGuard(effSel, docHasDisabledCss, hoverPointerOffSubjects) && !hoverDisabledCoverage.isCovered(blk, effSel);
+        const reactions = splitTopLevelCommas(effSel).filter((one) => hoverDisabledCoverage.isReaction(blk, one));
+        if (!isUnguarded && reactions.length === 0) continue;
         const cleanSpan = slice.text.slice(blk.selectorStart, blk.bodyStart - 1);
         const leadingWs = cleanSpan.length - cleanSpan.trimStart().length;
         const trailingWs = cleanSpan.length - cleanSpan.trimEnd().length;
@@ -2764,6 +2769,14 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         );
         const hdrLine = offsetToLine(cleanComments, selStartAbs);
         if (!hoverDisLines.has(hdrLine)) continue;
+        if (reactions.length > 0) {
+          skipped.push({
+            line: hdrLine,
+            ruleId: "dsaf/no-hover-on-disabled",
+            reason: disabledHoverAdvice(reactions.map((one) => one.trim())),
+          });
+        }
+        if (!isUnguarded) continue;
         const rawSelSlice = raw.slice(selStartAbs, selEndAbs);
         // The guard also holds for the rules nested in this one (`&:hover { .tip { … } }`).
         const inner = cssBlocks.filter((b) => b.bodyStart > blk.bodyStart && b.bodyEnd < blk.bodyEnd);
@@ -2916,11 +2929,13 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const sibToks = sibMasked ? scanTwTokensWithOffsets(sibMasked).map((x) => x.tok) : [];
         const localAn = analyzeTwHoverDisabledTokens(localToks.map((x) => x.tok), sibToks);
         const sibAn = sibToks.length > 0 ? analyzeTwHoverDisabledTokens(sibToks, localToks.map((x) => x.tok)) : { hasDisabled: false, hasHoverGuard: false };
-        if (!(localAn.hasDisabled || sibAn.hasDisabled) || localAn.hasHoverGuard || sibAn.hasHoverGuard) continue;
+        const reactions = localAn.reactionIndexes.map((x) => localToks[x.tokenIndex]);
+        const isUnguarded = (localAn.hasDisabled || sibAn.hasDisabled) && !localAn.hasHoverGuard && !sibAn.hasHoverGuard;
+        if (!isUnguarded && reactions.length === 0) continue;
 
         const unguarded = [];
         for (const [i, item] of localToks.entries()) {
-          if (!localAn.changedIndexes.has(i)) continue;
+          if (!isUnguarded || !localAn.changedIndexes.has(i)) continue;
           const parts = splitTwTokenParts(item.tok);
           if (!parts.valid || parts.variantCount === 0) continue;
           const varSegs = splitTwColonSegmentsRaw(item.tok.slice(0, Math.max(0, parts.coreStart - 1)));
@@ -2928,13 +2943,14 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const hasEn = varSegs.some((s) => isEnabledTwGuardSeg(s.seg));
           if (!hasDis && !hasEn && varSegs.some((s) => isSelfHoverTwSeg(s.seg))) unguarded.push(item);
         }
-        if (unguarded.length === 0) continue;
-        const firstTokPos = span.contentStart + mapDecRange(decMap, unguarded[0].index, unguarded[0].end)[0];
+        const first = unguarded[0] || reactions[0];
+        if (!first) continue;
+        const firstTokPos = span.contentStart + mapDecRange(decMap, first.index, first.end)[0];
         const firstLn = offsetToLine(nonStyleClean, firstTokPos);
         if (!hoverDisLines.has(firstLn)) continue;
         if (seenHover.has(firstTokPos)) continue;
         seenHover.add(firstTokPos);
-        skipped.push({ line: firstLn, ruleId: "dsaf/no-hover-on-disabled", reason: twHoverAdvice(unguarded.map((x) => x.tok)) });
+        skipped.push({ line: firstLn, ruleId: "dsaf/no-hover-on-disabled", reason: twHoverAdvice(unguarded.map((x) => x.tok), reactions.map((x) => x.tok)) });
       }
     }
 

@@ -16425,7 +16425,9 @@ export function runSelfTest({
         [[[["&.selected", "&:focus"], [line, off]]], outline, 2],
         [[[["&[aria-selected=true]", "&:focus"], [line, off]]], outline, 2],
         [[[["&.selected"], [other]], [["&:focus"], [line, off]]], outline, 0],
-        [[[["&:hover", "&:disabled:hover"], [line]]], hover, 1],
+        [[[["&:hover", "&:disabled:hover"], [line]]], hover, 2], // the hover has no guard, and the disabled button gets its look
+        [[[["&:hover:where(:not(:disabled))", "&:disabled:hover"], [line]]], hover, 1],
+        [[[["&"], [other]], [["&:disabled:hover"], [line]]], hover, 1],
         [[[["&:hover"], [line]], [["&:disabled:hover"], [other]]], hover, 0],
         [[[["&"], [line, off]], [["&:focus"], [line, off]]], outline, 2],
         [[[["&"], [other, off]], [["&:focus"], [line, off]]], outline, 0],
@@ -16450,7 +16452,7 @@ export function runSelfTest({
         // One equal value in a real reset, and a hover that sets what the disabled button has at rest.
         ["button:hover { color: red; opacity: 1 } button:disabled:hover { color: gray; opacity: 1 }", hover, 0],
         ["button:hover { color: red } button:disabled { color: red } button:disabled:hover { color: red }", hover, 0],
-        ["button:disabled { opacity: .5 } button:hover { color: red } button:disabled:hover { color: red }", hover, 1],
+        ["button:disabled { opacity: .5 } button:hover { color: red } button:disabled:hover { color: red }", hover, 2],
         [".btn:hover, .btn:not(:hover) { color: red } .btn:disabled { opacity: .5 }", hover, 0],
         [".btn { cursor: pointer } .btn:hover:focus-visible { cursor: pointer; outline: 2px solid red } .btn:disabled { opacity: .5 }", hover, 0],
         // How a selector is written makes no difference, and what a rule can hold for the focus counts.
@@ -16469,6 +16471,95 @@ export function runSelfTest({
         ["hover:bg-red-500 disabled:hover:bg-red-500 disabled:opacity-50", hover, 1],
         ["hover:bg-red-500 disabled:hover:bg-gray-100 disabled:opacity-50", hover, 0],
       ]) assert.equal(totalOf(button(cls), rule), expected, `R14-checker-56 ${cls}`);
+    }
+  });
+  section("r14-checker-60", () => {
+    // R14-checker-60: a rule that takes one focus style away is clean when the cascade leaves another one.
+    {
+      const ring = ".x:focus { box-shadow: 0 0 0 2px red; outline: 0 }";
+      for (const [css, isFound] of [
+        [`${ring} .x.on:focus { box-shadow: none; background: navy; outline: 0 }`, false],
+        [`${ring} .x.on { background: white } .x.on:focus { box-shadow: none; background: navy; outline: 0 }`, false],
+        [`${ring} .x.on { box-shadow: none } .x.on:focus { background: navy; outline: 0 }`, false],
+        [`${ring} .x { border: 1px solid gray } .w .x:focus { box-shadow: none; border-color: red }`, false],
+        // What is left is there at rest too, or draws nothing.
+        [`${ring} .x.on { background: navy } .x.on:focus { box-shadow: none; background: navy; outline: 0 }`, true],
+        [`${ring} .x.on:focus { box-shadow: none; background: transparent; outline: 0 }`, true],
+        [`${ring} .x { border: 0 } .x.on:focus { box-shadow: none; border-color: red; outline: 0 }`, true],
+        [`${ring} .x.on:focus { box-shadow: none; color: red; outline: 0 }`, true],
+        [`${ring} .w .x:focus { box-shadow: none }`, true],
+        [`${ring} .x.on:focus { box-shadow: none; background: navy } .w .x.on:focus { background: none }`, true],
+      ]) assert.equal(totalOf(stateDefects(css), "no-outline-none") > 0, isFound, `R14-checker-60 ${css}`);
+    }
+  });
+  section("r14-checker-61", () => {
+    // R14-checker-61: a selector for the hovered disabled control is compared with the disabled control at rest.
+    {
+      const hover = "no-hover-on-disabled";
+      for (const [css, isFound] of [
+        ...[":not(:disabled)", ":enabled", ":where(:not(:disabled):not([aria-disabled=\"true\"]))"].map((guard) => [`button:hover${guard}, button:disabled:hover { background: navy }`, true]),
+        ["button { background: white } button:disabled:hover { background: navy }", true],
+        ["button { background: white } button:disabled { background: gray } button:enabled:hover { background: navy } button[disabled]:hover { background: white }", true],
+        ["button { background: white } button:disabled:is(:hover, :focus) { background: navy }", true],
+        ["button { color: navy } button:active:hover { color: red } button:disabled { opacity: .5 }", true],
+        ["button { color: navy } button:focus:hover { color: red } button:disabled { opacity: .5 }", true],
+        // Resets: the value at rest, written in another way too, or a value that is not the look of the hover.
+        ["button { background: white; opacity: .5 } button:hover { background: navy; opacity: 1 } button:disabled:hover { background: #fff; opacity: 0.50 }", false],
+        ["button { background: white } button:disabled { background: gray } button:hover { background: navy } button[disabled]:hover { background: gray }", false],
+        ["button:enabled:hover { background: navy } button:disabled:hover { background: white }", false],
+        ["button { background: none } button:disabled:hover { background: transparent }", false],
+        ["button { opacity: 1 } button:hover { opacity: .5 } button:hover { opacity: 1 } button:disabled { color: gray }", false],
+        // Nothing to compare, nothing to see, or no hover at all.
+        ["button { border: 0 } button:disabled:hover { border-right-width: 1px }", false],
+        ["button:hover::after { content: ''; top: 0 } button:disabled::after, button:disabled:hover::after { content: ''; top: 0 }", false],
+        ["button:disabled:hover { background: navy }", false],
+        ["button { cursor: pointer } button:disabled:hover { cursor: not-allowed }", false],
+        ["button { background: white } button:disabled { pointer-events: none } button:disabled:hover { background: navy }", false],
+        ["button { background: white !important } button:disabled:hover { background: navy }", false],
+        ["button { background: white } button:disabled { @include off } button:disabled:hover { background: gray }", false],
+        ["button { background: white } fieldset:disabled button:hover { background: gray } button:disabled { background: gray }", false],
+      ]) assert.equal(totalOf(stateDefects(css, "a.scss"), hover) > 0, isFound, `R14-checker-61 ${css}`);
+      for (const [cls, isFound] of [
+        ["enabled:hover:bg-red-500 disabled:hover:bg-red-500", true],
+        ["bg-white enabled:hover:bg-red-500 disabled:hover:bg-gray-100", true],
+        ["bg-white disabled:bg-gray-100 disabled:hover:bg-white", true],
+        ["bg-white disabled:bg-gray-100 enabled:hover:bg-red-500 disabled:hover:bg-gray-100", false],
+        ["text-sm disabled:hover:text-gray-500", false],
+        ["bg-white disabled:pointer-events-none disabled:hover:bg-red-500", false],
+        ["cursor-pointer disabled:hover:cursor-not-allowed", false],
+      ]) {
+        assert.equal(totalOf(stateDefects(`export const A = () => <button type="button" className="${cls}">x</button>;`, "a.tsx"), hover) > 0, isFound, `R14-checker-61 ${cls}`);
+        assert.equal(totalOf(stateDefects(`.btn { @apply ${cls}; }`), hover) > 0, isFound, `R14-checker-61 @apply ${cls}`);
+      }
+
+      // Against the cascade of the button, which has every value at rest.
+      let t = 14;
+      const random = (n) => {
+        t = (t + 0x6d2b79f5) | 0;
+        let v = Math.imul(t ^ (t >>> 15), 1 | t);
+        v = (v + Math.imul(v ^ (v >>> 7), 61 | v)) ^ v;
+        return ((v ^ (v >>> 14)) >>> 0) % n;
+      };
+      const pick = (list) => list[random(list.length)];
+      const some = (max, make) => Array.from({ length: 1 + random(max) }, make);
+      const weights = { button: 1, "button:disabled": 11, "button[disabled]": 11, "button:hover": 11, "button:enabled:hover": 21, "button:hover:not(:disabled)": 21, "button:hover:where(:not(:disabled))": 11, "button:disabled:hover": 21 };
+      const decls = ["background: navy", "background: white", "color: navy", "color: white", "opacity: 0.5", "opacity: 1"];
+      let defects = 0;
+      for (let i = 0; i < 400; i++) {
+        const rules = [[["button"], ["background: white", "color: navy", "opacity: 1"]], [["button:disabled"], [pick(decls)]], ...some(4, () => [some(2, () => pick(Object.keys(weights))), some(2, () => pick(decls))])];
+        const styleOf = (isHovered) => {
+          const style = {};
+          for (const [[selector], set] of oneByOne(rules)) {
+            if (/enabled|not\(/.test(selector) || (selector.includes(":hover") && !isHovered)) continue;
+            for (const [prop, value] of set.map((d) => d.split(": "))) if (!style[prop] || weights[selector] >= style[prop].weight) style[prop] = { value, weight: weights[selector] };
+          }
+          return Object.values(style).map(({ value }) => value).join();
+        };
+        const isReaction = styleOf(true) !== styleOf(false);
+        defects += isReaction;
+        for (const form of [rules, oneByOne(rules)]) assert.equal(totalOf(stateDefects(sheetOf(form)), hover) > 0, isReaction, `R14-checker-61 the disabled button with and without the hover:\n${sheetOf(form)}`);
+      }
+      assert.ok(defects > 50 && defects < 350, `R14-checker-61 the sheets hold both results (${defects})`);
     }
   });
   section("r14-checker-57", () => {
@@ -16497,7 +16588,7 @@ export function runSelfTest({
       }
       assert.ok(found > 100, `R14-checker-57 the sheets hold defects (${found})`);
 
-      const looks = ["border-color: var(--a)", "border-color: var(--b)", "box-shadow: 0 0 0 2px var(--a)", "box-shadow: 0 0 0 2px var(--b)", "background: navy", "background: white"];
+      const looks = ["border-color: var(--a)", "border-color: var(--b)", "box-shadow: 0 0 0 2px var(--a)", "box-shadow: 0 0 0 2px var(--b)", "box-shadow: none", "background: navy", "background: white"];
       let defects = 0;
       for (let i = 0; i < 400; i++) {
         const rules = some(4, () => [[pick([".x", ".x.on", ".x:focus", ".x:focus", ".x.on:focus"])], [...some(2, () => pick(looks)), ...(random(3) ? ["outline: 0"] : [])]]);
@@ -16512,7 +16603,7 @@ export function runSelfTest({
         };
         const isLost = [false, true].filter((isOn) => !isOn || rules.some(([[selector]]) => selector.includes(".on"))).some((isOn) => {
           const [rest, focus] = [styleOf(isOn, false), styleOf(isOn, true)];
-          return focus.outline && !Object.entries(focus).some(([prop, { value }]) => prop !== "outline" && value !== rest[prop]?.value);
+          return focus.outline && !Object.entries(focus).some(([prop, { value }]) => prop !== "outline" && value !== "none" && value !== rest[prop]?.value);
         });
         defects += isLost;
         assert.equal(totalOf(stateDefects(sheetOf(rules)), "no-outline-none") > 0, isLost, `R14-checker-57 rest and focus of the element:\n${sheetOf(rules)}`);
@@ -16529,6 +16620,8 @@ export function runSelfTest({
         ["variants of one element", (n) => lines(n, (i) => `.x.v${i} { border-color: var(--c${i}) } .x.v${i}:focus ${look}`)],
         ["one element in many places", (n) => lines(n, (i) => `.a .c${i} .x { border-color: var(--a) } .a .c${i} .x:focus ${look}`)],
         ["one long rule", (n) => `.x { border-color: red } .x:focus { ${lines(n, (i) => `border-color: var(--c${i});`)} outline: 0 }`],
+        ["a ring taken away", (n) => `.x:focus { outline: 0; box-shadow: 0 0 0 2px red }\n${lines(n, (i) => `.x.v${i}:focus { outline: 0; box-shadow: none; background: var(--a${i}) }`)}`],
+        ["looks of one hovered disabled button", (n) => `.x { color: red } ${lines(n, (i) => `.x.v${i}.btn:disabled { @include off } .x.v${i}.btn:disabled:hover { color: var(--a${i}) }`)}`],
         ["resets of the hover", (n) => lines(n, (i) => `.x${i}:hover, .x${i}:disabled:hover { color: var(--a) } .x${i}:disabled { color: red }`)],
       ]) assertGrowth(`R14-checker-58 ${what}`, (n, attempt) => { const css = `/* ${attempt} */\n${make(n)}`; return () => scanUiContent(css, "a.css", { tier: "all" }); }, 100, 800, 24);
     }

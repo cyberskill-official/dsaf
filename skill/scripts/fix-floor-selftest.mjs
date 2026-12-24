@@ -3205,7 +3205,8 @@ export function runSelfTest({
       );
       const hoverRes1 = applyFloorFixes(hoverCss, { dryRun: false, dsCss: false });
       assert.equal(hoverRes1.beforeFloor, 7, `R4.4 hover.css expected beforeFloor=7: ${JSON.stringify(hoverRes1)}`);
-      assert.equal(hoverRes1.afterFloor, 2, `R4.4 hover.css: the ::before and ::after rules are listed: ${JSON.stringify(hoverRes1)}`);
+      // The guard does not change `.cta:disabled:hover`, which gives the disabled button the look of the hover.
+      assert.equal(hoverRes1.afterFloor, 3, `R4.4 hover.css: the ::before and ::after rules and .cta:disabled:hover are listed: ${JSON.stringify(hoverRes1)}`);
       const hoverOut = readFileSync(hoverCss, "utf8");
       assert.match(hoverOut, /\.btn:hover:where\(:not\(:disabled\):not\(\[aria-disabled="true"\]\)\)\s*\{/);
       assert.match(hoverOut, /\.btn:hover::before\s*\{/);
@@ -5549,6 +5550,22 @@ export function runSelfTest({
       const { after, reasons } = applyTo("r14-checker-59", { "a.css": css }, { rules: ["no-outline-none-naked"] });
       assert.equal(/:focus-visible \{ outline: 2px/.test(after["a.css"]), isFixed, `R14-checker-59: ${css}: ${reasons}`);
       assert.deepEqual(reasons, [], `R14-checker-59: ${css}`);
+    }
+  });
+
+  section("r14-checker-62", () => {
+    // R14-checker-62: the guard of the hover does not hide that the disabled button reacts: that selector is listed and stays a finding.
+    const run = (files) => applyTo("r14-checker-62", files, { rules: ["no-hover-on-disabled"] });
+    const first = run({ "a.css": "button:hover, button:disabled:hover { background: navy; }\n" });
+    assert.match(first.after["a.css"], /^button:hover:where\(:not\(:disabled\)[^{]*\), button:disabled:hover \{/, "R14-checker-62: the hover gets the guard");
+    assert.equal(first.reasons.length, 1, `R14-checker-62: ${first.reasons}`);
+    assert.match(first.reasons[0], /(?<!, )button:disabled:hover changes a disabled control on hover/, "R14-checker-62: the selector is named");
+    const second = run(first.after);
+    assert.deepEqual([second.after, second.reasons], [first.after, first.reasons], "R14-checker-62: a second run says the same");
+    for (const files of [{ "b.css": "button { background: white; }\nbutton:disabled:hover { background: navy; }\n" }, { "c.css": ".btn { @apply bg-white disabled:hover:bg-red-500; }\n" }, { "d.tsx": 'export const D = () => <button type="button" className="bg-white disabled:hover:bg-red-500">x</button>;\n' }]) {
+      const { after, reasons } = run(files);
+      assert.deepEqual(after, files, "R14-checker-62: no edit");
+      assert.match(reasons.join(), /disabled:hover\S* changes a disabled control on hover/, `R14-checker-62: ${Object.keys(files)}`);
     }
   });
 

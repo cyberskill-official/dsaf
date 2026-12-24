@@ -338,7 +338,7 @@ export const LEGACY_RULES = [
     tier: "floor",
     defaultLevel: "error",
     shortDescription: "Hover styles apply to disabled interactive controls.",
-    help: "Guard :hover rules with :not(:disabled):not([aria-disabled='true']) or write Tailwind enabled:hover:* (dsaf fix edits only CSS rules that style the hovered control itself).",
+    help: "Guard :hover rules with :not(:disabled):not([aria-disabled='true']) or write Tailwind enabled:hover:* (dsaf fix edits only CSS rules that style the hovered control itself). A :disabled:hover rule must keep the values that the disabled control has at rest.",
     basis: "best-practice",
     standards: [],
     rationale: "A disabled control that reacts to hover looks operable, so users click it and get no response.",

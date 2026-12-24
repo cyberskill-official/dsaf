@@ -70,7 +70,7 @@ Default Static Analysis Results Interchange Format (SARIF 2.1.0) severity: **Err
 | [`dsaf/no-100vw`](#no-100vw) | `error` | `css`, `jsx`, `html` | `always` | Horizontal overflow risk from 100vw width. **Fix:** Use width: 100% (or w-full) with overflow-x: clip on html, body. |
 | [`dsaf/no-autoplay-unmuted`](#no-autoplay-unmuted) | `error` | `jsx`, `html` | `always` | Autoplaying &lt;video> missing muted attribute. **Fix:** Add muted (and playsinline) on autoplaying media, or remove autoplay. |
 | [`dsaf/no-hidden-at-rest`](#no-hidden-at-rest) | `error` | `css`, `jsx`, `html` | `always` | Reveal container ships invisible (opacity: 0) at rest. **Fix:** Render visible by default and gate reveal hiding behind .js or @starting-style. |
-| [`dsaf/no-hover-on-disabled`](#no-hover-on-disabled) | `error` | `css`, `jsx`, `html` | `always` | Hover styles apply to disabled interactive controls. **Fix:** Guard :hover rules with :not(:disabled):not([aria-disabled='true']) or write Tailwind enabled:hover:* (dsaf fix edits only CSS rules that style the hovered control itself). |
+| [`dsaf/no-hover-on-disabled`](#no-hover-on-disabled) | `error` | `css`, `jsx`, `html` | `always` | Hover styles apply to disabled interactive controls. **Fix:** Guard :hover rules with :not(:disabled):not([aria-disabled='true']) or write Tailwind enabled:hover:* (dsaf fix edits only CSS rules that style the hovered control itself). A :disabled:hover rule must keep the values that the disabled control has at rest. |
 | [`dsaf/no-layout-transition`](#no-layout-transition) | `error` | `css`, `jsx`, `html` | `always` | Animating layout geometry property (width, height, top, left). **Fix:** Animate transform or opacity instead of layout-reflow properties. |
 | [`dsaf/no-outline-none-naked`](#no-outline-none-naked) | `error` | `css`, `jsx`, `html` | `always` | Focus outline removed without visible replacement ring. **Fix:** Provide a :focus-visible outline (>= 3:1 contrast) or another visible focus indicator: a ring, border, box shadow, underline or background change on focus. |
 | [`dsaf/no-transition-all`](#no-transition-all) | `error` | `css`, `jsx`, `html` | `always` | Disallowed transition: all / transition-all. **Fix:** Transition explicit GPU-composited properties (opacity, transform, colors) instead of all. |
@@ -4166,7 +4166,7 @@ Hover styles apply to disabled interactive controls.
 - **Success criteria:** none (not a WCAG success-criterion failure)
 - **Maturity:** stable · **Since:** 2026.12.1 · **Auto-fix (`dsaf fix`):** yes
 - **Why:** A disabled control that reacts to hover looks operable, so users click it and get no response.
-- **Fix:** Guard :hover rules with :not(:disabled):not([aria-disabled='true']) or write Tailwind enabled:hover:* (dsaf fix edits only CSS rules that style the hovered control itself).
+- **Fix:** Guard :hover rules with :not(:disabled):not([aria-disabled='true']) or write Tailwind enabled:hover:* (dsaf fix edits only CSS rules that style the hovered control itself). A :disabled:hover rule must keep the values that the disabled control has at rest.
 - **Configure:** `"rules": { "dsaf/no-hover-on-disabled": "off" }` (or `"warn"` / `"error"`)
 - **Waive:** central waiver only, with `allowFloorWaivers`, `owner`, `approvedBy` and `expires`; an inline `dsaf-ignore` is rejected.
 

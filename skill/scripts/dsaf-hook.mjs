@@ -12241,7 +12241,7 @@ const OPEN_BODY_RE = /@(?:include|extend|mixin)\b|(?:^|[;{}\s])[.#][\w-]+(?:\(\s
 const splitValue = (value) => String(value).match(/(?:[^\s()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))+/g) || [];
 const valueKey = (value) =>
   splitValue(value)
-    .map((part) => (/^[-+]?0(?:\.0+)?(?:px|r?em)$/i.test(part) ? "0" : /--|[$@]/.test(part) ? part.replace(/\s+/g, "") : focusBackgroundColorKey(part)))
+    .map((part) => (/^[-+]?0(?:\.0+)?(?:px|r?em)$/i.test(part) ? "0" : /^[-+]?(?:\d+\.?|\d*\.\d+)(?:[a-z]+|%)?$/i.test(part) ? parseFloat(part) + part.replace(/^[-+\d.]+/, "").toLowerCase() : /--|[$@]/.test(part) ? part.replace(/\s+/g, "") : focusBackgroundColorKey(part)))
     .join(" ");
 
 /** The declarations of a rule body that can show a state: `[{ prop, value, imp, start, end }]`, a border by side and component. */
@@ -12315,6 +12315,7 @@ function twLook(tok) {
 }
 
 const STATE_PSEUDO_RE = /(?<!\\):(?:focus(?:-visible|-within)?|hover|active)(?![\w-])/gi;
+const HOVER_ONLY_RE = /^(?!.*(?<!\\):active(?![\w-])).*(?<!\\):hover(?![\w-])/is;
 const FOCUS_PSEUDO_RE = /(?<!\\):focus(?:-visible|-within)?(?![\w-])/i;
 /**
  * The element that one selector is about, without its state: `{ simple, pseudo, around, isFocus, isWithin, isHover, isRestOnly, isEnabledOnly, isDisabled }`.
@@ -12393,13 +12394,56 @@ const isVariantOf = (variant, el) => hasAllOf(el.simple, variant.simple) && [...
 const LOOK_PROP_RE = /^(?:border-[trbl]-|box-shadow$|background$|outline|tw:(?!=))/;
 const MAX_REST_VARIANTS = 256; // of one element
 const MAX_SPLIT_LIST = 64; // selectors, as many as badBranches() judges one by one
+const isPureGlobalScopedSelector = (sel) => {
+  const { segs } = splitSelectorChain(String(sel || "").trim());
+  if (segs.length === 0) return false;
+  return segs.every((seg) => {
+    const s = seg.trim();
+    const m = /^:global\s*\(/i.exec(s);
+    if (!m) return false;
+    let d = 1;
+    let q = null;
+    let closeIdx = -1;
+    for (let i = m[0].length; i < s.length; i++) {
+      const ch = s[i];
+      if (q) {
+        if (ch === "\\" && i + 1 < s.length) {
+          i++;
+          continue;
+        }
+        if (ch === q) q = null;
+      } else if (ch === '"' || ch === "'") {
+        q = ch;
+      } else if (ch === "(") {
+        d++;
+      } else if (ch === ")") {
+        d--;
+        if (d === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeIdx === -1) return false;
+    const tail = s.slice(closeIdx + 1).trim();
+    return tail === "" || /^(?:::[a-zA-Z0-9_-]+|:[a-zA-Z0-9_-]+(?:\([^()]*\))?)+$/.test(tail);
+  });
+};
+const computeScopedSpecificity = (sel, blk = null) => {
+  const sp = computeSelectorSpecificity(sel);
+  return blk?.isScoped && !isPureGlobalScopedSelector(sel) ? [sp[0], sp[1] + 1, sp[2]] : sp;
+};
 /**
  * Compares states with rest for the rule blocks of one file. `restOf(el, conds)` gives the value and the rule of each property that
  * can be read, `isUnchanged(selector, conds)` tells that a focus on the element of `selector`, or on one of its variants, changes
  * nothing. A variant is the same subject with more classes, ids or attributes, when the file styles it.
+ * `hoverOf(el, conds)` gives the look of a disabled element under the pointer (`now`), and the look that the hover rules give the same
+ * element when it is enabled (`enabled`), with a guard or without one.
+ * `isShown(selector, conds)` tells the opposite for certain: each rule that can touch the element is read, and all of them leave a
+ * focus style. False when one of them cannot be compared.
  */
 function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_RE.test(prop), otherFiles = [] } = {}) {
-  const kinds = { rest: new Map(), focus: new Map() };
+  const kinds = { rest: new Map(), focus: new Map(), hover: new Map(), other: new Map() }; // other: only isShown() asks for these, as rules it cannot compare
   const focusProps = new Set(); // custom properties that a focus rule sets: a value that uses one changes with it
   let order = 0;
   for (const blk of [...otherFiles, ...blocks]) {
@@ -12407,7 +12451,7 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
     if (!blk || blk.inKeyframes || blk.inStartingStyle) continue;
     const list = blk.resolvedSelector || blk.selector || "";
     const isFocusBlock = FOCUS_PSEUDO_RE.test(list);
-    if (!isFocusBlock && order <= otherFiles.length) continue;
+    const isOtherFile = order <= otherFiles.length;
     if (isFocusBlock) for (const m of String(blk.body || "").matchAll(/(?<![\w-])(--[\w-]+)\s*:/g)) focusProps.add(m[1]);
     const all = lookDecls(blk.body);
     const decls = all.filter((d) => isWanted(d.prop));
@@ -12418,18 +12462,22 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
     const conds = Array.isArray(blk.conditions) ? blk.conditions : [];
     for (const selector of selectorBranches(list)) {
       const el = selectorElement(selector);
-      if (el.isHover || (el.isFocus && el.isRestOnly)) continue;
-      const spec = computeSelectorSpecificity(selector);
+      const isOther = isOtherFile || (el.isFocus && (el.isHover || el.isRestOnly));
+      const isOnlyHover = !isOther && el.isHover;
+      if (isOnlyHover && !HOVER_ONLY_RE.test(stripNotPseudo(selector))) continue;
+      const spec = computeScopedSpecificity(selector, blk);
       const key = JSON.stringify([normalizeCssSelectorCase(selector), conds]);
       const ruleIn = (map) => {
         if (!map.has(key)) map.set(key, { el, conds, isOpen: false, values: new Map() });
         return map.get(key);
       };
-      if (isOpen) ruleIn(kinds.focus).isOpen = true;
-      const rule = ruleIn(el.isFocus ? kinds.focus : kinds.rest);
+      if (isOther) ruleIn(kinds.other);
+      if (!isOnlyHover && (el.isHover || (el.isFocus ? el.isRestOnly : isOtherFile))) continue;
+      if (isOpen && !isOnlyHover) ruleIn(kinds.focus).isOpen = true;
+      const rule = ruleIn(isOnlyHover ? kinds.hover : el.isFocus ? kinds.focus : kinds.rest);
       for (const d of decls) {
         const isUntold = el.isFocus && d.value !== null && hasOwnColor && /currentcolor/.test(d.value);
-        setWinner(rule.values, d.prop, { value: isUntold ? null : d.value, imp: d.imp, spec, order, blk, isRestOnly: el.isRestOnly });
+        setWinner(rule.values, d.prop, { value: isUntold ? null : d.value, imp: d.imp, spec, order, blk, isRestOnly: el.isRestOnly, start: d.start, end: d.end, isUtility: d.isUtility });
       }
     }
   }
@@ -12438,6 +12486,7 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
     const rank = !old ? 1 : next.imp !== old.imp ? (next.imp ? 1 : -1) : layerOrder(next.blk, old.blk) * (next.imp ? -1 : 1) || compareSpecificity(next.spec, old.spec) || next.order - old.order;
     if (rank >= 0) values.set(prop, next);
   }
+  const isSelectorList = (part) => /^:(?:is|where)\(/i.test(part);
   const partsOf = (el) => new Set([...el.simple, ...el.around.flatMap(({ simple }) => [...simple])]);
   const index = {};
   for (const [kind, map] of Object.entries(kinds)) {
@@ -12450,6 +12499,7 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
     for (const rule of map.values()) {
       add(byRarest, rarest(partsOf(rule.el)), rule);
       for (const part of rule.el.simple) add(byPart, part, rule);
+      if (rule.el.simple.size === 0 || [...rule.el.simple].some(isSelectorList)) add(byPart, null, rule); // it can be for any element
     }
     index[kind] = { rarest, byRarest, byPart };
   }
@@ -12461,6 +12511,10 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
     return values;
   };
   const restOf = (el, conds) => cascade(rulesFor("rest", el, conds));
+  const hoverOf = (el, conds) => ({
+    now: cascade([...rulesFor("rest", el, conds).filter((rule) => !rule.el.isRestOnly), ...rulesFor("hover", el, conds)]),
+    enabled: cascade(rulesFor("hover", { ...el, isDisabled: false }, conds).filter((rule) => !rule.el.isDisabled)),
+  });
   const variantRules = new Map();
   const variantsOf = (el, conds) => {
     const key = [...el.simple].join(" ");
@@ -12479,20 +12533,52 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
     }
     return out;
   };
+  /** Does the element get `now` for a property on focus, and is that another look than `before`, at rest? */
+  const isChange = (prop, now, before) => {
+    if (now.value === null || !before || before.value === null || [...now.value.matchAll(/--[\w-]+/g)].some(([name]) => focusProps.has(name))) return true;
+    if (now.value === before.value) return false;
+    if (before.isRestOnly) return true;
+    const both = new Map([[prop, before]]);
+    setWinner(both, prop, now);
+    return both.get(prop) === now;
+  };
   const isChangedOn = (el, conds) => {
     const rules = rulesFor("focus", el, conds);
     if (rules.some((rule) => rule.isOpen)) return true;
     const rest = restOf(el, conds);
     const focus = cascade(rules);
-    return [...focus].some(([prop, now]) => {
-      if (!isDrawn(prop, focus)) return false;
-      const before = rest.get(prop);
-      if (now.value === null || !before || before.value === null || [...now.value.matchAll(/--[\w-]+/g)].some(([name]) => focusProps.has(name))) return true;
-      if (now.value === before.value) return false;
-      if (before.isRestOnly) return true;
-      const both = new Map([[prop, before]]);
-      setWinner(both, prop, now);
-      return both.get(prop) === now;
+    return [...focus].some(([prop, now]) => isDrawn(prop, focus) && isChange(prop, now, rest.get(prop)));
+  };
+  /** Does what the cascade leaves of the focus rules show the focus with a border, shadow or background, by the measure for one rule? */
+  const isShownOn = (el, conds) => {
+    const rules = rulesFor("focus", el, conds);
+    const rest = restOf(el, conds);
+    const focus = cascade(rules);
+    if (rules.some((rule) => rule.isOpen || rule.el.isWithin) || [...rest, ...focus].some(([, d]) => d.value === null || d.isUtility)) return false;
+    // `border-color` shows nothing on a border that has no width at rest.
+    const all = cascade([{ values: rest }, { values: focus }]);
+    const left = [...focus].filter(([prop, now]) => !prop.startsWith("outline") && isChange(prop, now, rest.get(prop)) && (!prop.startsWith("border") || isDrawn(prop, all))).sort(([, a], [, b]) => a.order - b.order || a.start - b.start);
+    const background = left.find(([prop]) => prop === "background")?.[1];
+    return (background && backgroundDeclDrawsColor({ prop: "background", val: background.value })) || hasVisibleFocusIndicator([...new Set(left.map(([, d]) => d.blk.body.slice(d.start, d.end)))].join("; "), ".x:focus");
+  };
+  const isShown = (selector, conds) => {
+    const el = selectorElement(selector);
+    if (el.pseudo || el.isRestOnly || (el.isFocus && el.isWithin) || [...el.simple].some(isSelectorList) || !isShownOn(el, conds)) return false;
+    const near = (kind) => [...new Set([null, ...el.simple].flatMap((part) => index[kind].byPart.get(part) || []))];
+    if (near("other").length > 0) return false;
+    const rules = [...near("rest"), ...near("focus")].filter((rule) => !rule.el.pseudo && !rule.el.isDisabled);
+    if (rules.length > MAX_REST_VARIANTS) return false;
+    const seen = new Set();
+    return rules.every((rule) => {
+      // An element that both rules are for.
+      const simple = new Set([...el.simple, ...rule.el.simple]);
+      const at = [{ ...el, simple }, { ...rule.el, simple }].find((both) => isRuleFor(rule.el, both) && isRuleFor(el, both));
+      if (!at) return false;
+      const all = [...new Set([...conds, ...rule.conds])];
+      const key = JSON.stringify([[...at.simple], at.around.map(({ simple, comb }) => [comb, ...simple]), all]);
+      if (seen.has(key)) return true;
+      seen.add(key);
+      return isShownOn(at, all);
     });
   };
   const memo = new Map();
@@ -12516,7 +12602,7 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
     const before = restOf(el, conds).get("background");
     return Boolean(now?.value) && backgroundDeclDrawsColor({ prop: "background", val: now.value }) && !(before && (before.value === now.value || before.imp > now.imp));
   };
-  return { restOf, isUnchanged, changesOf, hasFocusBackground };
+  return { restOf, hoverOf, isUnchanged, changesOf, hasFocusBackground, isShown };
 }
 
 /**
@@ -12526,7 +12612,7 @@ function createStateLooks(blocks, layerOrder, { isWanted = (prop) => LOOK_PROP_R
 function splitFocusBlocks(blocks, layerOrder, otherFiles) {
   const parts = new Map();
   const isRule = (blk) => blk && !blk.inKeyframes && !blk.inStartingStyle;
-  if (![...blocks, ...otherFiles].some((blk) => isRule(blk) && FOCUS_PSEUDO_RE.test(blk.resolvedSelector || blk.selector || ""))) return { blocks, partOf: (blk) => blk, bodyOf: (blk, selector, body = blk?.body) => body, isUnchanged: () => false, hasFocusBackground: () => false };
+  if (![...blocks, ...otherFiles].some((blk) => isRule(blk) && FOCUS_PSEUDO_RE.test(blk.resolvedSelector || blk.selector || ""))) return { blocks, partOf: (blk) => blk, bodyOf: (blk, selector, body = blk?.body) => body, isUnchanged: () => false, hasFocusBackground: () => false, isShown: () => false };
   const keyOf = (selector) => stripHoverGuard(String(selector || "")).trim();
   const condsOf = (blk) => (Array.isArray(blk?.conditions) ? blk.conditions : []);
   let looks = null;
@@ -12558,7 +12644,9 @@ function splitFocusBlocks(blocks, layerOrder, otherFiles) {
     const from = parts.get(blk?._origBlk)?.get(keyOf(selector)); // `dsaf fix` asks about a block as it would write it
     return from ? { ...blk, bodyStart: from.bodyStart, docBodyStart: from.docBodyStart, _origBlk: from } : parts.get(blk)?.get(keyOf(selector)) || blk;
   };
-  return { blocks: split, partOf, bodyOf, isUnchanged, hasFocusBackground: (selector, blk) => getLooks().hasFocusBackground(selector, condsOf(blk)) };
+  // Not for a block as an edit or an expression would make it: the looks are those of the file.
+  const isShown = (selector, blk) => Boolean(blk && !blk._origBlk) && selectorBranches(keyOf(selector)).every((one) => getLooks().isShown(one, condsOf(blk)));
+  return { blocks: split, partOf, bodyOf, isUnchanged, isShown, hasFocusBackground: (selector, blk) => getLooks().hasFocusBackground(selector, condsOf(blk)) };
 }
 
 // createFocusSafetyChecker helpers: selector normalization and branch memos, block order and outline suppression,
@@ -12759,45 +12847,6 @@ function createFocusSelectorHelpers(focusScan) {
       segs.map((seg) => stripFocusFromCompound(seg) || "*"),
       combs
     );
-  };
-  const isPureGlobalScopedSelector = (sel) => {
-    const { segs } = splitSelectorChain(String(sel || "").trim());
-    if (segs.length === 0) return false;
-    return segs.every((seg) => {
-      const s = seg.trim();
-      const m = /^:global\s*\(/i.exec(s);
-      if (!m) return false;
-      let d = 1;
-      let q = null;
-      let closeIdx = -1;
-      for (let i = m[0].length; i < s.length; i++) {
-        const ch = s[i];
-        if (q) {
-          if (ch === "\\" && i + 1 < s.length) {
-            i++;
-            continue;
-          }
-          if (ch === q) q = null;
-        } else if (ch === '"' || ch === "'") {
-          q = ch;
-        } else if (ch === "(") {
-          d++;
-        } else if (ch === ")") {
-          d--;
-          if (d === 0) {
-            closeIdx = i;
-            break;
-          }
-        }
-      }
-      if (closeIdx === -1) return false;
-      const tail = s.slice(closeIdx + 1).trim();
-      return tail === "" || /^(?:::[a-zA-Z0-9_-]+|:[a-zA-Z0-9_-]+(?:\([^()]*\))?)+$/.test(tail);
-    });
-  };
-  const computeScopedSpecificity = (sel, blk = null) => {
-    const sp = computeSelectorSpecificity(sel);
-    return blk?.isScoped && !isPureGlobalScopedSelector(sel) ? [sp[0], sp[1] + 1, sp[2]] : sp;
   };
   // C2: the result depends only on the selector text and blk.isScoped, and no caller mutates it.
   const focusMetaMemo = [new Map(), new Map()];
@@ -14407,7 +14456,7 @@ export function createFocusSafetyChecker(allCssBlocks, externalBlocks = []) {
       if (!hasDirectFvOnSubj && isBranchTargetOnlySafe(p, blk, false)) return true;
       if (hasBranchParentFocusWithin(p, blk)) return true;
       if (hasBranchItemHighlightRule(p, blk)) return true;
-      return hasBranchSiblingFocusVisible(p, blk) || (states.hasFocusBackground(p, blk) && !states.isUnchanged(blk, p));
+      return hasBranchSiblingFocusVisible(p, blk) || (states.hasFocusBackground(p, blk) && !states.isUnchanged(blk, p)) || states.isShown(p, blk);
     });
   };
   checker.getBorderSuppression = (selStr, blk = null, srcBlk = null, opts = {}) => {
@@ -14631,7 +14680,8 @@ function readTwHover(tok) {
  * Check whether a Tailwind utility token list has disabled:* paired with unguarded hover:*. `around` holds the other classes of the
  * element. A disabled-state `pointer-events-none` (see isTwDisabledPointerOffToken) counts as a hover guard. A `hover:` utility that
  * the element also has without the hover (`disabled:bg-x hover:bg-x`) changes nothing, and `disabled:hover:bg-x` next to
- * `hover:bg-x` guards nothing.
+ * `hover:bg-x` guards nothing. `reactionIndexes` are the `disabled:hover:` utilities that change the disabled element: with the look
+ * of the hover, guarded or not, or with another value than at rest.
  */
 export function analyzeTwHoverDisabledTokens(tokens, around = []) {
   const own = tokens.map(readTwHover);
@@ -14642,8 +14692,16 @@ export function analyzeTwHoverDisabledTokens(tokens, around = []) {
   const changes = all.filter(isChange);
   const unguardedHoverIndexes = own.flatMap((t, tokenIndex) => (t && isChange(t) ? [{ tokenIndex, hoverSeg: t.hoverSeg }] : []));
   const hasDisabled = own.some((t) => t?.isDisabled);
+  const isPointerOff = [...tokens, ...around].some(isTwDisabledPointerOffToken);
+  const isReaction = (t) => {
+    if (isPointerOff || !t.hoverSeg || !t.isDisabled || NO_HOVER_LOOK_RE.test(twLook(t.core)?.key)) return false;
+    const rest = atRest.filter((r) => r.around === t.around && twLook(r.core)?.key === twLook(t.core)?.key);
+    const own = rest.some((r) => r.isDisabled) ? rest.filter((r) => r.isDisabled) : rest;
+    return own.length > 0 ? !own.some((r) => isLike(r, t)) : all.some((h) => h.hoverSeg && !h.isDisabled && isLike(h, t));
+  };
+  const reactionIndexes = own.flatMap((t, tokenIndex) => (t && isReaction(t) ? [{ tokenIndex, hoverSeg: t.hoverSeg }] : []));
   const hasHoverGuard = own.some((t, i) => t && (isTwDisabledPointerOffToken(tokens[i]) || (t.hoverSeg && (t.isEnabled || (t.isDisabled && !changes.some((c) => isLike(c, t)))))));
-  return { hasDisabled, hasHoverGuard, unguardedHoverIndexes: hasDisabled && !hasHoverGuard ? unguardedHoverIndexes : [], changedIndexes: new Set(unguardedHoverIndexes.map((x) => x.tokenIndex)) };
+  return { hasDisabled, hasHoverGuard, unguardedHoverIndexes: hasDisabled && !hasHoverGuard ? unguardedHoverIndexes : [], reactionIndexes, changedIndexes: new Set(unguardedHoverIndexes.map((x) => x.tokenIndex)) };
 }
 
 export function isTwDisabledCursorToken(tok) {
@@ -14719,15 +14777,18 @@ export function isCssControlHoverWithoutDisabledGuard(effSelector, docHasDisable
 
 /**
  * dsaf/no-hover-on-disabled: a `:hover` rule on a control is safe for disabled controls when the file already handles
- * the disabled state for that element. Returns `(hoverBlk, selector) => boolean`, true when every unguarded control
- * `:hover` branch is covered by one of:
+ * the disabled state for that element. Returns `{ isCovered, isReaction }`, both `(hoverBlk, selector) => boolean`. `isReaction` tells
+ * that a selector for the hovered disabled control itself (`button:disabled:hover`) changes it: a value is another one than at rest,
+ * or, when the file does not tell the value at rest, all values are those of the hover. `isCovered` is true when every unguarded
+ * control `:hover` branch is covered by one of:
  * - the disabled styling of the file belongs to other elements: every disabled selector names classes, none of
  *   which is a class of the hover subject (`.control[data-disabled]` says nothing about `button:empty:hover`);
  * - an explicit reset: the same element with a disabled marker and `:hover` (`&:disabled { &:hover { ... } }`)
  *   redeclares every property the hover rule sets;
  * - a later rule for the same element with a disabled marker and no `:hover` (`&.disabled { ... }`, equal
  *   specificity, later in the file) redeclares every property the hover rule sets;
- * - the disabled element has the values of the hover rule at rest too, so that nothing changes on it.
+ * - the disabled element has the values of the hover rule at rest too, or the cascade gives it those that it has at rest, so that
+ *   nothing changes on it.
  * A disabled rule that changes only cursor or opacity, or overrides only some of the hover properties, covers nothing, nor does a
  * reset that gives the disabled element the look of the hover, when it does not have that look at rest.
  */
@@ -14743,7 +14804,10 @@ function cssDeclPropSet(body) {
   return new Set([...topLevelCssDeclText(body).matchAll(/(?<![\w$@-])(-{0,2}[a-zA-Z][\w-]*)\s*:(?!:)\s*[^;{}]/g)].map((m) => cssDeclPropName(m[1])));
 }
 const cssDeclPropName = (name) => name.toLowerCase().replace(/^(transition)-property$|^(outline)-offset$/, "$1$2");
-export function createHoverDisabledCoverage(allDocBlocks) {
+// These show no other look: a cursor is seen only under the pointer.
+const NO_HOVER_LOOK_RE = /^(?:cursor|pointer-events|transition|tw:=(?:cursor|pointer-events|transition))/;
+const CSS_WIDE_RE = /^(?:inherit|initial|unset|revert|revert-layer)$/i;
+export function createHoverDisabledCoverage(allDocBlocks, pointerOffSubjects = null) {
   const blocks = (allDocBlocks || []).filter((b) => b && !b.inKeyframes && !b.inStartingStyle);
   const disabled = [];
   let genericDisabled = false;
@@ -14759,7 +14823,35 @@ export function createHoverDisabledCoverage(allDocBlocks) {
     }
   }
   let looks = null;
-  return (hoverBlk, selector) => {
+  const getLooks = () => (looks ||= createStateLooks(blocks, createCascadeLayerComparator(blocks), { isWanted: () => true }));
+  let openRest = null; // rules at rest with a mixin or an `@extend`: the file does not tell what they set
+  const isOpenAtRest = (el) => {
+    openRest ||= blocks.filter((b) => OPEN_BODY_RE.test(b.body || "")).flatMap((b) => selectorBranches(b.resolvedSelector || b.selector || "").map(selectorElement)).filter((rule) => !rule.isHover && !rule.isFocus);
+    return openRest.some((rule) => isRuleFor(rule, el));
+  };
+  const isReaction = (blk, selector) =>
+    selectorBranches(selector).some((branch) => {
+      const el = selectorElement(branch);
+      if (!el.isDisabled || !el.isHover || el.isFocus) return false;
+      const plain = stripNotPseudo(unwrapGlobalSel(branch));
+      if (!splitSelectorChain(plain).segs.some((seg) => HOVER_ONLY_RE.test(seg) && DISABLED_CSS_SELECTOR_RE.test(seg) && CONTROL_CSS_SELECTOR_RE.test(seg))) return false;
+      if (pointerOffSubjects?.has("") || pointerOffSubjects?.has(normalizeCssSubjectKey(plain.replace(/(?<!\\):hover(?![\w-])/gi, "").replace(DISABLED_CSS_SELECTOR_GLOBAL_RE, "")))) return false;
+      const conds = Array.isArray(blk.conditions) ? blk.conditions : [];
+      const rest = getLooks().restOf(el, conds);
+      if (rest.get("pointer-events")?.value === "none") return false;
+      const { now, enabled } = getLooks().hoverOf(el, conds);
+      const own = new Map(lookDecls(blk.body).map((d) => [d.prop, d]));
+      const shown = [...own.values()].filter((d) => d.value !== null && !NO_HOVER_LOOK_RE.test(d.prop) && now.get(d.prop)?.value === d.value);
+      const isSame = (a, b) => a === b || (NO_LOOK_RE.test(a) && NO_LOOK_RE.test(b));
+      const isTold = (d) => typeof rest.get(d.prop)?.value === "string" && !CSS_WIDE_RE.test(rest.get(d.prop).value) && !CSS_WIDE_RE.test(d.value);
+      // A part of a border that is drawn neither at rest nor on hover shows nothing.
+      const isSeen = (d) => !d.prop.startsWith("border-") || !rest.has(d.prop) || isDrawn(d.prop, now) || isDrawn(d.prop, rest);
+      const changed = shown.filter((d) => isTold(d) && isSeen(d) && !isSame(rest.get(d.prop).value, d.value));
+      if (changed.length > 0 && !isOpenAtRest(el)) return true;
+      const untold = [...changed, ...shown.filter((d) => !isTold(d))].filter((d) => enabled.has(d.prop));
+      return untold.length > 0 && untold.every((d) => enabled.get(d.prop).value === d.value);
+    });
+  const isCovered = (hoverBlk, selector) => {
     const propsOf = (blk) => new Set([...cssDeclPropSet(blk?.body), ...lookDecls(blk?.body).filter((d) => d.isUtility).map((d) => d.name)]);
     const hoverProps = propsOf(hoverBlk);
     const branches = splitTopLevelCommas(unwrapGlobalSel(selector)).filter((r) => !HOVER_DISABLED_GUARD_RE.test(r)).map((r) => normalizeCssSelectorCase(r.trim())).filter(Boolean);
@@ -14776,11 +14868,13 @@ export function createHoverDisabledCoverage(allDocBlocks) {
       const isLater = (d) => (d.blk === hoverBlk ? inList.indexOf(d.branch) > inList.indexOf(br) : d.blk.bodyStart > hoverBlk.bodyStart);
       const same = disabled.filter((d) => d.base === base && (d.hover || isLater(d)));
       let atRest = null;
+      let now = null;
       const isAtRest = (decls) => {
         if (!atRest) {
           const el = selectorElement(br);
-          looks ||= createStateLooks(blocks, createCascadeLayerComparator(blocks), { isWanted: () => true });
-          atRest = looks.restOf({ ...el, simple: new Set([...el.simple, ":disabled"]), isDisabled: true }, Array.isArray(hoverBlk.conditions) ? hoverBlk.conditions : []);
+          const at = [{ ...el, simple: new Set([...el.simple, ":disabled"]), isDisabled: true }, Array.isArray(hoverBlk.conditions) ? hoverBlk.conditions : []];
+          atRest = getLooks().restOf(...at);
+          now = getLooks().hoverOf(...at).now;
         }
         return decls.length > 0 && decls.every((d) => d.value !== null && atRest.get(d.prop)?.value === d.value);
       };
@@ -14792,14 +14886,16 @@ export function createHoverDisabledCoverage(allDocBlocks) {
           return reset.length === hover.length && reset.every((r, i) => r.value !== null && r.prop === hover[i].prop && r.value === hover[i].value);
         });
       const isOnFocus = /(?<!\\):focus-visible(?![\w-])/i.test(stripNotPseudo(br));
+      const isInHoverLook = HOVER_ONLY_RE.test(stripNotPseudo(br)) && !FOCUS_PSEUDO_RE.test(stripNotPseudo(br)); // hoverOf() reads no `:active:hover`
       return [...hoverProps].every((name) => {
         if (isOnFocus && /^outline(?:-|$)/.test(name)) return true; // `.btn:hover:focus-visible { outline: … }` draws a focus ring
         const hover = declsOf(hoverBlk, name);
-        if (isAtRest(hover)) return true;
+        if (isAtRest(hover) || (isInHoverLook && isAtRest(hover.map((d) => ({ prop: d.prop, value: now.get(d.prop)?.value ?? null }))))) return true;
         return same.some((d) => propsOf(d.blk).has(name) && (!d.hover || !isHoverLook(d.blk) || isAtRest(declsOf(d.blk, name))));
       });
     });
   };
+  return { isCovered, isReaction };
 }
 
 function isTwColorUtilityCore(core, allowedPrefixes = null) {
@@ -16654,8 +16750,10 @@ function checkCssBlocksWave1({
       const docHeaderOffset = slice.baseOffset + selStart + (nonWsRel >= 0 ? nonWsRel : 0);
 
       // 1b (Floor): CSS :hover on button/control lacking :not(:disabled) when disabled styling exists in file
-      const isUnguardedHover = (selector) => isCssControlHoverWithoutDisabledGuard(selector, docHasDisabledCss, pointerOffSubjects) && !(hoverDisabledCoverage ||= createHoverDisabledCoverage(allDocBlocks))(blk, selector);
-      const unguarded = includeFloor && badBranches(effSelector, isUnguardedHover);
+      const getCoverage = () => (hoverDisabledCoverage ||= createHoverDisabledCoverage(allDocBlocks, pointerOffSubjects));
+      const isUnguardedHover = (selector) => isCssControlHoverWithoutDisabledGuard(selector, docHasDisabledCss, pointerOffSubjects) && !getCoverage().isCovered(blk, selector);
+      const isReaction = (selector) => docHasDisabledCss && HOVER_ONLY_RE.test(selector) && getCoverage().isReaction(blk, selector);
+      const unguarded = includeFloor && badBranches(effSelector, (selector) => isUnguardedHover(selector) || isReaction(selector));
       if (unguarded) {
         findings.push({
           file: filePath,
@@ -16663,7 +16761,9 @@ function checkCssBlocksWave1({
           ruleId: "dsaf/no-hover-on-disabled",
           tier: "floor",
           severity: "error",
-          message: `CSS \`:hover\` selector \`${effSelector.trim()}\` lacks \`:not(:disabled)\` / \`:not([aria-disabled="true"])\` guard.`,
+          message: isUnguardedHover(effSelector)
+            ? `CSS \`:hover\` selector \`${effSelector.trim()}\` lacks \`:not(:disabled)\` / \`:not([aria-disabled="true"])\` guard.`
+            : `CSS selector \`${effSelector.trim()}\` changes a disabled control on hover: give it the values that the disabled control has at rest, or remove it.`,
           ...unguarded,
         });
       }
@@ -16686,8 +16786,9 @@ function checkCssBlocksWave1({
           }
         }
         const hovRes = analyzeTwHoverDisabledTokens(allBlockTokens);
-        if (hovRes.unguardedHoverIndexes.length > 0) {
-          const firstBad = tokenMeta[hovRes.unguardedHoverIndexes[0].tokenIndex];
+        const firstHover = hovRes.unguardedHoverIndexes[0] || hovRes.reactionIndexes[0];
+        if (firstHover) {
+          const firstBad = tokenMeta[firstHover.tokenIndex];
           if (firstBad) {
             findings.push({
               file: filePath,
@@ -16695,7 +16796,9 @@ function checkCssBlocksWave1({
               ruleId: "dsaf/no-hover-on-disabled",
               tier: "floor",
               severity: "error",
-              message: `\`@apply\` mixes \`disabled:\` with unguarded \`hover:\` utility \`${firstBad.tok}\`; use \`enabled:hover:\` or \`disabled:hover:\`.`,
+              message: hovRes.unguardedHoverIndexes.length > 0
+                ? `\`@apply\` mixes \`disabled:\` with unguarded \`hover:\` utility \`${firstBad.tok}\`; use \`enabled:hover:\` or \`disabled:hover:\`.`
+                : `\`${firstBad.tok}\` changes a disabled control on hover: use the utility that the disabled control has at rest, or remove it.`,
             });
           }
         }
@@ -16888,8 +16991,10 @@ function scanMarkupTwAttrWave1({
       const sibAnalysis = siblingToks.length > 0 ? analyzeTwHoverDisabledTokens(siblingToks, localToks.map((x) => x.tok)) : { hasDisabled: false, hasHoverGuard: false };
       const combinedHasDisabled = localAnalysis.hasDisabled || sibAnalysis.hasDisabled;
       const combinedHasGuard = localAnalysis.hasHoverGuard || sibAnalysis.hasHoverGuard;
-      if (combinedHasDisabled && !combinedHasGuard && localToks.length > 0) {
-        const unguardedLocal = localToks.filter((_, i) => localAnalysis.changedIndexes.has(i));
+      const reactions = new Set(localAnalysis.reactionIndexes.map((x) => localToks[x.tokenIndex]));
+      const isUnguarded = combinedHasDisabled && !combinedHasGuard;
+      if (isUnguarded || reactions.size > 0) {
+        const unguardedLocal = [...localToks.filter((_, i) => isUnguarded && localAnalysis.changedIndexes.has(i)), ...reactions];
         const allToks = [...localToks.map((x) => x.tok), ...siblingToks];
         const firstHit = unguardedLocal.find((x) => !isInertDisabled(attr.contentStart, x.tok, allToks));
         if (firstHit) {
@@ -16901,7 +17006,9 @@ function scanMarkupTwAttrWave1({
             ruleId: "dsaf/no-hover-on-disabled",
             tier: "floor",
             severity: "error",
-            message: `Tailwind \`disabled:\` utility paired with unguarded \`${firstHit.tok}\`; guard with \`enabled:hover:*\` or \`disabled:hover:*\`.`,
+            message: reactions.has(firstHit)
+              ? `Tailwind \`${firstHit.tok}\` changes a disabled control on hover: use the utility that the disabled control has at rest, or remove it.`
+              : `Tailwind \`disabled:\` utility paired with unguarded \`${firstHit.tok}\`; guard with \`enabled:hover:*\` or \`disabled:hover:*\`.`,
           });
         }
       }
