@@ -231,6 +231,7 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 - `dsaf/no-outline-none-naked` gives `@apply` the same result as the same utilities in a `class` attribute: a focus border color counts when the element has a border.
 - `dsaf fix` changes only the focus styles that `dsaf check` reports. In a minified file it could also change a `focus:ring-*` class of another rule on the same line.
 - `dsaf fix` lists a focus outline reset that is still a finding after the ring was added, because another focus rule for the element can take the ring away.
+- An error that has several lines can be read and pasted. When DSAF cannot edit a Codex `config.toml`, `dsaf setup` and `dsaf mcp install` print the `[mcp_servers.dsaf]` table to add by hand on lines of its own, and an option without its value gives one plain line. Before, the line breaks were printed as `\x0a`. `dsaf hook install` now escapes control characters in the hook command and the path that it prints.
 
 ## v2026.12.15 (2026-12-19)
 
