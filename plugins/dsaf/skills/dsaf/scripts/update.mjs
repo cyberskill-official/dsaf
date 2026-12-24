@@ -21,9 +21,10 @@ import { generateGuardrails } from "./generate-guardrails.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
 import { CodexTomlError, findStaleMcpConfigs, installMcpConfig, readMcpServerEntry, resolveMcpTargets, safeHomedir } from "./mcp-server.mjs";
-import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, writeValidatedOutputFile } from "./ci-report.mjs";
-import { findDsafHookPinMatches } from "./dsaf-hook.mjs";
-import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { assertPathWithinRoot, errorExitCode, exitAfterStdoutFlush, programPath, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertUtf8ForRewrite, clientFile, HOOK_FILES, jsonTextLike } from "./lib/config-files.mjs";
+import { findDsafHookPinMatches, hookCommandNodes } from "./dsaf-hook.mjs";
+import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { checkLatestVersion, compareSemver, parseSemver } from "./update-check.mjs";
@@ -32,9 +33,10 @@ import { DSAF_VERSION } from "./version.mjs";
 export const UPDATE_VERSION = DSAF_VERSION;
 
 function relPath(base, target) {
-  return relative(base, target).replace(/\\/g, "/") || ".";
+  return slashPath(relative(base, target)) || ".";
 }
 
+/** `stripBom: false` is for a file that is written back: one that is not valid UTF-8 is refused. */
 function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000, { stripBom = true } = {}) {
   let st;
   try {
@@ -56,6 +58,7 @@ function readBoundedUtf8(filePath, label = filePath, maxBytes = 2_000_000, { str
   if (text === null) {
     throw new Error(`Refusing to read binary file containing NUL bytes: ${label}`);
   }
+  if (!stripBom) assertUtf8ForRewrite(rawBytes, label);
   return !stripBom && rawBytes.length >= 3 && rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf
     ? `\uFEFF${text}`
     : text;
@@ -748,7 +751,7 @@ function readUserGitHttpConfig() {
   return new Promise((resolvePromise) => {
     try {
       execFile(
-        "git",
+        programPath("git"), // null (no git on a Windows PATH) throws: caught below
         ["config", "--null", "--get-regexp", "^http\\."],
         { timeout: 5_000, windowsHide: true, maxBuffer: 1_000_000, cwd: parsePath(process.cwd()).root, env: { ...env, GIT_TERMINAL_PROMPT: "0" } },
         (err, stdout) => resolvePromise(err ? "" : String(stdout || ""))
@@ -768,7 +771,7 @@ async function defaultAnnualTagExists(tag) {
   const { args, options } = annualTagCheckCommand(tag, await readUserGitHttpConfig());
   return new Promise((resolvePromise) => {
     try {
-      execFile("git", args, options, (err, stdout) => {
+      execFile(programPath("git"), args, options, (err, stdout) => {
         if (err) return resolvePromise(null);
         resolvePromise(String(stdout || "").split(/\r?\n/).some((l) => l.split(/\s+/)[1] === `refs/tags/${tag}`));
       });
@@ -785,8 +788,8 @@ function annualLineUnconfirmedNote(line) {
 
 /**
  * The annual line to move older floating `@vYYYY` refs to, or null. Fail safe: a rewrite happens only after the tag
- * `v<line>` is confirmed on the DSAF repository (`opts.annualTagExists(tag)` when given, else `git ls-remote`). Offline,
- * on an error, a timeout or a missing tag, nothing is marked outdated and nothing is rewritten. An error or timeout (any
+ * `v<line>` is confirmed on the DSAF repository (`opts.annualTagExists(tag)` when given, else `git ls-remote`). Offline
+ * (`--offline` or DSAF_OFFLINE), on an error, a timeout or a missing tag, nothing is marked outdated and nothing is rewritten. An error or timeout (any
  * answer but true or false) also prints one note on stderr (`opts.onNote` receives it instead when given).
  */
 async function resolveAnnualLine(cli, workflows, opts = {}) {
@@ -794,7 +797,9 @@ async function resolveAnnualLine(cli, workflows, opts = {}) {
   if (!line) return null;
   const needsMove = (workflows || []).some((wf) => (wf.floatingRefs || []).some((r) => isOlderAnnualTag(r, line)));
   if (!needsMove) return line;
-  if (opts.offline) return null;
+  // DSAF_OFFLINE turns off every version lookup: the tag check (`git ls-remote`) obeys it like the registry check.
+  const env = opts.env || process.env;
+  if (opts.offline || env.DSAF_OFFLINE === "1" || env.DSAF_OFFLINE === "true") return null;
   const check = typeof opts.annualTagExists === "function" ? opts.annualTagExists : defaultAnnualTagExists;
   let result;
   try {
@@ -817,6 +822,7 @@ function assertWorkflowWritable(wf, absTarget) {
   if (!existsSync(wf.fullPath) || !statSync(wf.fullPath).isFile()) {
     throw new Error(`Destination workflow file '${wf.file}' is not a regular file: ${wf.fullPath}`);
   }
+  readBoundedUtf8(wf.fullPath, wf.file, 2_000_000, { stripBom: false }); // throws when it cannot be rewritten
 }
 
 /** Floating annual Action tags (`@v2026`) behind `annualLine` move forward; any other floating major tag is left alone. */
@@ -867,37 +873,13 @@ function rewriteWorkflowPins(raw, targetVersion = UPDATE_VERSION, annualLine = n
 
 // F5: agent hook configs written by `dsaf hook install` / `dsaf setup --with-hook` pin `@cyberskill/dsaf@<version> hook ...`.
 // `update` moves an older pin to this version; the unpinned (--track-latest) form and local `node .../dsaf-hook.mjs` are left alone.
-const HOOK_DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const HOOK_CONFIG_REL_PATHS = [".claude/settings.json", ".cursor/hooks.json", ".codex/hooks.json", ".codex/dsaf-hook.json"];
-
-function walkHookCommandSlots(parsed, onSlot) {
-  const seen = new Set();
-  const stack = [parsed];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node !== "object" || seen.has(node)) continue;
-    seen.add(node);
-    if (Array.isArray(node)) {
-      for (let i = node.length - 1; i >= 0; i--) {
-        if (node[i] && typeof node[i] === "object") stack.push(node[i]);
-      }
-      continue;
-    }
-    if (Object.hasOwn(node, "command") && typeof node.command === "string") {
-      onSlot(node, "command", node.command);
-    }
-    for (const [k, v] of Object.entries(node)) {
-      if (HOOK_DANGEROUS_OBJ_KEYS.has(k) || k === "command") continue;
-      if (v && typeof v === "object") stack.push(v);
-    }
-  }
-}
+const HOOK_CONFIG_REL_PATHS = [...Object.values(HOOK_FILES), ".codex/dsaf-hook.json"];
 
 function collectHookTargets(absTarget) {
   const items = [];
-  for (const rel of HOOK_CONFIG_REL_PATHS) {
-    const full = join(absTarget, rel);
-    if (!assertContainedProjectReadPath(absTarget, full, rel)) continue;
+  for (const file of HOOK_CONFIG_REL_PATHS) {
+    const { path: full, root, label: rel } = clientFile(absTarget, file);
+    if (!assertContainedProjectReadPath(root, full, rel)) continue;
     let lst = null;
     try {
       lst = lstatSync(full);
@@ -918,15 +900,10 @@ function collectHookTargets(absTarget) {
     const raw = readBoundedUtf8(full, rel);
     if (!raw.trim()) continue;
     const parsed = readJsonObjectStrict(full, rel);
-    const pins = [];
-    walkHookCommandSlots(parsed, (_obj, _key, cmdStr) => {
-      for (const m of findDsafHookPinMatches(cmdStr)) {
-        pins.push(m.version);
-      }
-    });
+    const pins = hookCommandNodes(parsed).flatMap((node) => findDsafHookPinMatches(node.command).map((m) => m.version));
     if (pins.length === 0) continue;
     const pinnedOlder = [...new Set(pins.filter((v) => isOlderSemver(v, UPDATE_VERSION)))];
-    items.push({ file: rel, fullPath: full, pins: [...new Set(pins)], pinnedOlder, status: pinnedOlder.length > 0 ? "outdated" : "up_to_date" });
+    items.push({ file: rel, fullPath: full, root, pins: [...new Set(pins)], pinnedOlder, status: pinnedOlder.length > 0 ? "outdated" : "up_to_date" });
   }
   return items;
 }
@@ -1000,10 +977,13 @@ function collectWorkflowTargets(absTarget) {
 
 // Path-based entry written by `dsaf setup` for user scope: `node <absolute .../bin/dsaf.mjs> mcp`. It follows the install
 // it points at, so `update` never rewrites it; it only reports whether that install is there and how old it is.
-function classifyPathMcpEntry(dsafCfg) {
+function classifyPathMcpEntry(dsafCfg, { agent, scope } = { agent: "claude", scope: "user" }) {
+  const setupFix = `re-run \`dsaf setup${agent === "claude" ? "" : ` --agent ${agent}`}${scope === "project" ? " --scope project" : ""}\``;
+  // Any program or script of the entry that is named by path and is gone: the client cannot start the server.
+  const dead = [dsafCfg.command, ...dsafCfg.args.filter((a) => /\.[cm]?js$/.test(a))].find((a) => typeof a === "string" && isAbsolute(a) && !existsSync(a));
+  if (dead) return { binPath: dead, installedVersion: null, status: "broken", fix: setupFix };
   const binPath = dsafCfg.args.find((a) => typeof a === "string" && isAbsolute(a) && /[\\/]bin[\\/]dsaf\.mjs$/.test(a));
   if (!binPath) return null;
-  const setupFix = "re-run `dsaf setup`";
   const pkgPath = join(dirname(dirname(binPath)), "package.json");
   let pkg = null;
   try {
@@ -1087,7 +1067,7 @@ export function collectMcpTargets({ absTarget, scope, allAgents, home }) {
         dsafCfg = parsed?.mcpServers?.dsaf;
       }
       if (!dsafCfg || !Array.isArray(dsafCfg.args)) continue;
-      const pathEntry = classifyPathMcpEntry(dsafCfg);
+      const pathEntry = classifyPathMcpEntry(dsafCfg, entry);
       if (pathEntry) {
         items.push({
           agent: entry.agent,
@@ -1375,7 +1355,9 @@ function planAndValidateApply({ absTarget, home, before, dsafBin, tmpRoots }) {
     });
   }
   for (const hk of before.hooks) {
-    if (hk.status === "outdated") assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
+    if (hk.status !== "outdated") continue;
+    assertWritableTargetType(hk.fullPath, false, hk.file, hk.root);
+    jsonTextLike(readBoundedUtf8(hk.fullPath, hk.file, 2_000_000, { stripBom: false }), {}, hk.file); // throws when it cannot be rewritten
   }
   return { personaUpdatePlan, guardrailUpdatePlan, floatingWriteErrors };
 }
@@ -1410,6 +1392,7 @@ export async function inspectProjectUpdates(targetDir = ".", opts = {}) {
     forceRefresh: !opts.offline && Boolean(opts.refresh),
     cachePath: resolveEffectiveCachePath(opts),
     fetchImpl: opts.fetchImpl,
+    retryFailed: true, // the user asked for this lookup
   });
 
   applyAnnualLineToWorkflows(local.workflows, await resolveAnnualLine(cli, local.workflows, opts));
@@ -1445,6 +1428,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     forceRefresh: !opts.offline && Boolean(opts.refresh),
     cachePath: resolveEffectiveCachePath(opts),
     fetchImpl: opts.fetchImpl,
+    retryFailed: true, // the user asked for this lookup
   });
   const annualLine = await resolveAnnualLine(cli, localBefore.workflows, opts);
   applyAnnualLineToWorkflows(localBefore.workflows, annualLine);
@@ -1562,26 +1546,20 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     for (const hk of before.hooks) {
       if (hk.status !== "outdated") continue;
       const raw = readBoundedUtf8(hk.fullPath, hk.file, 2_000_000, { stripBom: false });
-      const hasUtf8Bom = raw.startsWith("\uFEFF");
       const parsed = readJsonObjectStrict(hk.fullPath, hk.file);
       let changed = false;
-      walkHookCommandSlots(parsed, (obj, key, cmdStr) => {
-        const matches = findDsafHookPinMatches(cmdStr).filter((m) => isOlderSemver(m.version, UPDATE_VERSION));
-        if (matches.length === 0) return;
-        let nextCmd = cmdStr;
-        for (const m of [...matches].sort((a, b) => b.start - a.start)) {
-          nextCmd = nextCmd.slice(0, m.start) + UPDATE_VERSION + nextCmd.slice(m.end);
-        }
-        if (nextCmd !== cmdStr) {
-          obj[key] = nextCmd;
+      for (const node of hookCommandNodes(parsed)) {
+        const matches = findDsafHookPinMatches(node.command).filter((m) => isOlderSemver(m.version, UPDATE_VERSION));
+        for (const m of matches.sort((a, b) => b.start - a.start)) {
+          node.command = node.command.slice(0, m.start) + UPDATE_VERSION + node.command.slice(m.end);
           changed = true;
         }
-      });
+      }
       if (!changed) continue;
-      const nextRaw = `${hasUtf8Bom ? "\uFEFF" : ""}${JSON.stringify(parsed, null, 2)}\n`;
+      const nextRaw = jsonTextLike(raw, parsed, hk.file);
       if (!dryRun) {
-        assertWritableTargetType(hk.fullPath, false, hk.file, absTarget);
-        writeValidatedOutputFile(hk.fullPath, nextRaw, { label: hk.file, rootDir: absTarget });
+        assertWritableTargetType(hk.fullPath, false, hk.file, hk.root);
+        writeValidatedOutputFile(hk.fullPath, nextRaw, { label: hk.file, rootDir: hk.root });
       }
       updated.push(`${hk.file} (${hk.pinnedOlder.join(",")} -> ${UPDATE_VERSION})`);
     }
@@ -1709,7 +1687,8 @@ if (isEntry) {
 
     if (values.help) {
       console.log(
-        "Usage: dsaf update [target] [--check] [--fail-if-outdated] [--all-agents] [--scope project|user] [--dry-run] [--offline] [--json] [--self-test] [--help]"
+        "Usage: dsaf update [target] [--check] [--fail-if-outdated] [--all-agents] [--scope project|user] [--dry-run] [--offline] [--json] [--self-test] [--help]\n" +
+          "  A [target] means that project only. Skills and MCP entries in the home directory are updated with --scope user, or by `dsaf update --all-agents` without a target."
       );
       process.exit(0);
     }
@@ -1724,6 +1703,8 @@ if (isEntry) {
         process.exit(2);
       }
       cliScope = normScope;
+    } else if (positionals.length > 0) {
+      cliScope = "project"; // naming a project never touches the installs in HOME
     }
     if (positionals.length > 1) {
       console.error(`ERROR: Unexpected extra positional argument '${escCtl(positionals[1])}'. Pass a single [target].`);

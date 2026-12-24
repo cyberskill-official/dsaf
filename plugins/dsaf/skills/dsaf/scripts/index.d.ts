@@ -15,6 +15,8 @@ export interface Finding {
   line?: number;
   /** 1-based, UTF-16 code units: the offending token, or the line's first non-blank character. Static hook findings only; never part of a finding's identity. */
   column?: number;
+  /** For how many things with the defect the finding stands (selectors of a list, missing keys), when they are counted. A finding baseline keeps it: more than accepted is new. */
+  defectCount?: number;
   ruleId: string;
   tier: Tier;
   severity: Severity;
@@ -67,8 +69,12 @@ export interface Coverage {
   analysed: number;
   excludedCount: number;
   excluded: string[];
+  /** How many of `excluded` the config's `ignores` took out. Present only when there are some. */
+  ignoredCount?: number;
   skippedCount: number;
   skipped: SkippedFile[];
+  /** Supported files skipped as `too-large` or `binary-content`; they fail the gate unless `failOnUnanalysed` is false. Present only when there are some. */
+  unjudgedCount?: number;
   failedCount: number;
   failed: SkippedFile[];
   /** Present only when files DSAF wrote itself (reports, JSON artifacts, this run's outputs) were left out. */
@@ -122,9 +128,12 @@ export interface Verdict {
   isProtectedBranch: boolean;
   failOnSoftSkip: boolean;
   softSkipOnProtected: boolean;
+  /** Gate failures other than findings: "runtime", "regression", "fail-on-new", "unused-ignores", "unanalysed-files". */
   gateFailures: unknown[];
   coverageStatus: "complete" | "partial" | "incomplete" | "no_files";
-  files: { discovered: number; analysed: number; excluded: number; skipped: number; failed: number };
+  /** "strict": any skipped file or zero files fails (`failOnUnanalysed: true`); "off": none does (`false`); "default": supported files skipped for size or content fail. */
+  unanalysedPolicy?: "default" | "strict" | "off";
+  files: { discovered: number; analysed: number; excluded: number; skipped: number; unjudged?: number; failed: number };
   [key: string]: unknown;
 }
 
@@ -143,6 +152,8 @@ export interface RuleMetadata {
   maturity: "stable" | "experimental" | "deprecated";
   /** DSAF version that introduced the rule. */
   since: string;
+  /** Only on a rule that shipped as experimental: the release that made it stable (`--rule-set` compares it). */
+  stableSince?: string;
 }
 
 export interface RuleCatalogEntry extends RuleMetadata {
@@ -174,6 +185,10 @@ export interface Config {
   trustVendoredMarkers?: boolean;
   /** true: Floor findings in story and example files are reported at Reflex too (default: only Reflex findings are lowered). */
   lowerStoryFloor?: boolean;
+  /** Prefixes (such as `--acme-`) of CSS custom properties that a stylesheet outside the project defines and reads. */
+  externalVarPrefixes?: string[];
+  /** false: only node_modules and dot-directories are left out by default (docs/exit-codes.md, "Default exclusions"). */
+  defaultIgnores?: boolean;
   locked: string[];
   /** Project custom rules (experimental, docs/custom-rules.md); present only when a config in the chain declares some. */
   customRules?: CustomRule[];
@@ -223,6 +238,10 @@ export interface AuditOptions {
   profile?: GateProfile | null;
   /** Lowest tier that fails the gate. Default "floor". */
   failOn?: FailOn | null;
+  /**
+   * true: zero analysed files or any skipped file fails the gate. false: no skipped file does. Unset: the config value,
+   * else only supported files skipped as `too-large` or `binary-content` fail.
+   */
   failOnUnanalysed?: boolean | null;
   /**
    * Gate findings in files that declare themselves vendored or generated like authored code. Default (false or unset,
@@ -271,6 +290,8 @@ export interface AuditOptions {
   brandPath?: string | null;
   mask?: string | null;
   maxAccentArea?: number | string | null;
+  /** Seconds one page may take in a browser check (default 120, or DSAF_TARGET_TIMEOUT); 0 turns the limit off. */
+  targetTimeout?: number | string | null;
   lighthouse?: boolean;
   zeroJs?: boolean;
   focusAaa?: boolean;
@@ -294,7 +315,7 @@ export interface AuditOptions {
   failOnUnusedIgnores?: boolean;
   findingBaselinePath?: string | null;
   changed?: string | null;
-  /** Git ref: gate only findings on lines added or modified since the merge base of this ref and HEAD (`--changed-lines`). */
+  /** Git ref: gate only findings that the changes since the merge base of this ref and HEAD touch or cause (`--changed-lines`). */
   changedLines?: string | null;
   ratchetTolerance?: number | null;
   crossOsRatchet?: boolean;
@@ -312,7 +333,22 @@ export interface AuditResult {
   passed: boolean;
   profile: GateProfile;
   ruleSet?: string;
-  config?: { path: string; hash: string; [key: string]: unknown };
+  config?: {
+    /** From the git root of the target; the bare file name for a file outside it, "inline" for a config object. */
+    path: string;
+    hash: string;
+    /** Rule ids the config sets to "off". */
+    rulesOff?: string[];
+    /** Findings removed because their rule is off (present with `rulesOff`). */
+    offFindingsCount?: number;
+    /** Number of `ignores` globs in force. */
+    ignoreGlobs?: number;
+    [key: string]: unknown;
+  };
+  /** With `scope`: the audited directory, relative to the target. */
+  scope?: string;
+  /** Rule and place of every waived finding; absent when there are none. */
+  waivedFindings?: Array<{ ruleId: string; tier?: string; file: string; line?: number; column?: number; [key: string]: unknown }>;
   waivers?: {
     waived?: number;
     expired?: number;
@@ -346,6 +382,8 @@ export interface AuditResult {
     reflex: number;
     finish: number;
     waived: number;
+    /** Floor findings among the waived ones. Present only when there are some. */
+    waivedFloor?: number;
     waiversExpired: number;
     waiversExpiringSoon: number;
     unusedIgnores: number;
@@ -359,7 +397,15 @@ export interface AuditResult {
   /** Active findings, Floor first. */
   ciFindings: Finding[];
   truncated?: { total: number; included: number; lists?: Record<string, unknown>; [key: string]: unknown };
-  findingBaselineDiff?: unknown;
+  findingBaselineDiff?: {
+    /** Baseline entries this run cannot judge; absent when there are none. */
+    notJudgedCount?: number;
+    /** Baseline entries whose finding is waived now; absent when there are none. */
+    waivedCount?: number;
+    [key: string]: unknown;
+  };
+  /** The checks made only on request that this run made, apart from those with a section of their own. */
+  optionalChecks?: string[];
   [key: string]: unknown;
 }
 

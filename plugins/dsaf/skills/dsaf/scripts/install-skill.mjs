@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertPathWithinRoot, errorExitCode } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
+import { userScopePath } from "./lib/config-files.mjs";
 
 function safeHomedir() {
   try {
@@ -96,7 +97,7 @@ function resolveTargets({ agent = "all", scope = "user", dir, cwd = process.cwd(
     if (!Object.hasOwn(roots, key)) {
       throw new Error(`Unknown --agent '${key}'. Supported: ${Object.keys(roots).join(", ")}, all`);
     }
-    const dest = join(base, ...roots[key]);
+    const dest = normScope === "user" ? userScopePath(base, roots[key]) : join(base, ...roots[key]);
     if (seen.has(dest)) continue;
     seen.add(dest);
     out.push({ agent: key, scope: normScope, path: dest });
@@ -353,6 +354,9 @@ function printUsage() {
 }
 
 function runSelfTest() {
+  // These name the real directories of the clients: the tests write only below a home of their own.
+  delete process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.CODEX_HOME;
   const scratch = mkdtempSync(join(tmpdir(), "dsaf-install-skill-"));
   try {
     const dryResults = installSkills({ agent: "claude", scope: "project", cwd: scratch, dryRun: true });

@@ -4,6 +4,8 @@ Release notes for DSAF (`@cyberskill/dsaf`), newest first. Versions are `YYYY.M.
 
 ## Unreleased
 
+## v2026.12.16 (2026-12-24)
+
 ### Behaviour change
 
 - `dsaf runtime`, `dsaf inspect` and the browser part of `dsaf check` and `dsaf audit` give each page 120 seconds. A page that has not finished by then is reported as not analysed and the run exits `3`; before, a page that blocked its main thread hung the run. Change the limit with `--target-timeout <seconds>` or `DSAF_TARGET_TIMEOUT`; `0` turns it off.

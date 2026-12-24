@@ -1,5 +1,5 @@
 /** dsaf/a11y-mouse-events-have-key-events: hover handlers need focus/blur equivalents for keyboard users (WCAG 2.1.1). */
-import { attrIsTrue, defineRule } from "../rule-api.mjs";
+import { defineRule } from "../rule-api.mjs";
 
 const hasHandler = (attr) => Boolean(attr) && (attr.isDynamic || (attr.staticVal !== false && attr.staticType !== "nullish"));
 
@@ -23,7 +23,7 @@ export default defineRule({
       element(node) {
         if (!node.isNative || node.hasSpread) return;
         const { byBase } = node;
-        if (attrIsTrue(byBase.get("aria-hidden"))) return;
+        if (node.isHidden) return;
         const missing = [];
         if (hasHandler(byBase.get("onmouseover")) && !hasHandler(byBase.get("onfocus")) && !hasHandler(byBase.get("onfocusin"))) missing.push("`onMouseOver` without `onFocus`");
         if (hasHandler(byBase.get("onmouseout")) && !hasHandler(byBase.get("onblur")) && !hasHandler(byBase.get("onfocusout"))) missing.push("`onMouseOut` without `onBlur`");

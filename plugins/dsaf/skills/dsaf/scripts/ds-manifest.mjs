@@ -21,13 +21,15 @@ import * as ciReport from "./ci-report.mjs";
 import { extractChangedFiles } from "./classify-visual-diff.mjs";
 import { decodeSourceBytes, discoverRepoHookContext } from "./dsaf-hook.mjs";
 import { analyzeDirectory, hasDesignTokenEvidence } from "./recon.mjs";
-import { MODULE_RULES, activeCustomCatalogRules, attachCustomCatalog, catalogEntryOf, domainEntryOf, mergeModuleEntries } from "./rule-registry.mjs";
+import { activeCustomCatalogRules, attachCustomCatalog, buildCatalog, catalogEntryOf, domainEntryOf } from "./rule-registry.mjs";
 import { loadConfig } from "./config.mjs";
 import { compileCustomRule, validateCustomRules } from "./custom-rules.mjs";
 import { safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
-import { deterministicNowIso } from "./lib/fs-safe.mjs";
+import { deterministicNowIso, slashPath } from "./lib/fs-safe.mjs";
+import { inventoryExclusions } from "./lib/default-exclusions.mjs";
+import { stripCommentsPreservingLines } from "./lib/source-lexer.mjs";
 
 const {
   RULE_CATALOG,
@@ -35,37 +37,14 @@ const {
   assertWritableOutputFile,
   errorExitCode,
   isDirectCliEntry,
+  assertSafeGitRef,
+  resolveGitRef,
   runSafeGit,
-  stripCommentsPreservingLines,
   writeValidatedOutputFile,
 } = ciReport;
 
 export const DS_MANIFEST_VERSION = DSAF_VERSION;
 
-const SKIP_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  "storybook-static",
-  "_audit",
-  "_vendor",
-  "src-tauri",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".vercel",
-  ".vercel-static",
-  ".storybook-public",
-  "coverage",
-  "playwright-report",
-  "test-results",
-  "audit-output",
-  "dsaf-audit-output",
-  "draft",
-  "__pycache__",
-  ".venv",
-]);
 
 const FILE_RTL_SIGNAL_RE =
   /(?:dir\s*=\s*(?:["']rtl["']|\{\s*["']rtl["']\s*\})|:dir\(\s*rtl\s*\)|\[\s*dir\s*=\s*["']?rtl["']?\s*\]|(?<![a-zA-Z0-9_-])rtl:|(?:^|[^a-zA-Z0-9_$])i18n(?:[A-Z0-9_]|[^a-zA-Z0-9_$])|\b(?:useTranslation|react-i18next|next-intl|react-intl|vue-i18n|@lingui)\b)/;
@@ -82,164 +61,9 @@ const CONFIG_BASENAME_RE =
 /**
  * Deterministic routing metadata covering every rule in `RULE_CATALOG`.
  * Each rule specifies the file domains where it applies and optional repo context guards.
- * Hand-written entries cover the legacy inline rules; module rules add theirs from `meta.domains` / `meta.requiresContext`.
+ * Built from `domains` and `requiresContext` in legacy-rules.mjs and in the `meta` of the module rules.
  */
-export const LEGACY_RULE_DOMAIN_META = {
-  "dsaf/dtcg-circular-ref": { domains: ["tokens", "design-md"] },
-  "dsaf/dtcg-unresolved-ref": { domains: ["tokens", "design-md"] },
-  "dsaf/dtcg-contrast-fail": { domains: ["tokens"] },
-  "dsaf/dtcg-invalid-color": { domains: ["tokens"] },
-  "dsaf/dtcg-invalid-dimension": { domains: ["tokens"] },
-  "dsaf/dtcg-type-mismatch": { domains: ["tokens"] },
-  "dsaf/dtcg-missing-type": { domains: ["tokens"] },
-  "dsaf/dtcg-legacy-key": { domains: ["tokens"] },
-  "dsaf/dtcg-invalid-font-weight": { domains: ["tokens"] },
-  "dsaf/dtcg-invalid-composite": { domains: ["tokens"] },
-  "dsaf/dtcg-invalid-name": { domains: ["tokens"] },
-  "dsaf/no-transition-all": { domains: ["css", "jsx", "html"] },
-  "dsaf/no-layout-transition": { domains: ["css", "jsx", "html"] },
-  "dsaf/no-100vw": { domains: ["css", "jsx", "html"] },
-  "dsaf/no-outline-none-naked": { domains: ["css", "jsx", "html"] },
-  "dsaf/no-autoplay-unmuted": { domains: ["jsx", "html"] },
-  "dsaf/no-hidden-at-rest": { domains: ["css", "jsx", "html"] },
-  "dsaf/floor-waiver-rejected": { domains: ["css", "jsx", "html", "tokens", "config"] },
-  "dsaf/runtime-check-failed": { domains: ["jsx", "html"] },
-  "dsaf/runtime-overflow": { domains: ["jsx", "html"] },
-  "dsaf/runtime-layout-clip": { domains: ["jsx", "html"] },
-  "dsaf/runtime-target-size": { domains: ["jsx", "html"] },
-  "dsaf/runtime-contrast": { domains: ["jsx", "html"] },
-  "dsaf/runtime-focus-leak": { domains: ["jsx", "html"] },
-  "dsaf/runtime-keyboard-trap": { domains: ["jsx", "html"] },
-  "dsaf/runtime-disabled-contrast": { domains: ["jsx", "html"] },
-  "dsaf/runtime-covered-text": { domains: ["jsx", "html"] },
-  "dsaf/runtime-rtl": { domains: ["jsx", "html"] },
-  "dsaf/runtime-shell-contract": { domains: ["jsx", "html"] },
-  "dsaf/runtime-interaction-fail": { domains: ["jsx", "html"] },
-  "dsaf/runtime-screenshot-diff": { domains: ["jsx", "html"] },
-  "dsaf/runtime-wiring-diff": { domains: ["jsx", "html"] },
-  "dsaf/regression-detected": { domains: ["config"] },
-  "dsaf/design-md-contrast-fail": { domains: ["design-md"] },
-  "dsaf/token-syntax-contrast": { domains: ["tokens"] },
-  "dsaf/no-hover-on-disabled": { domains: ["css", "jsx", "html"] },
-  "dsaf/runtime-disabled-hover": { domains: ["jsx", "html"] },
-  "dsaf/runtime-modal-stack": { domains: ["jsx", "html"] },
-  "dsaf/runtime-forced-colors": { domains: ["css", "jsx", "html"] },
-  "dsaf/runtime-focus-obscured": { domains: ["css", "jsx", "html"] },
-  "dsaf/runtime-label-in-name": { domains: ["jsx", "html"] },
-  "dsaf/runtime-pointer-cancellation": { domains: ["jsx", "html"] },
-  "dsaf/runtime-wai-aria-fail": { domains: ["jsx", "html"] },
-  "dsaf/runtime-broken-image": { domains: ["jsx", "html"] },
-  "dsaf/runtime-script-error": { domains: ["jsx", "html"] },
-  "dsaf/brand-drift-fail": { domains: ["design-md", "css", "jsx", "html"], requiresContext: { designMdOrDomain: true } },
-  "dsaf/hardcoded-color": { domains: ["css", "jsx", "html"] },
-  "dsaf/important-override": { domains: ["css", "jsx", "html"] },
-  "dsaf/off-grid-spacing": { domains: ["css", "jsx", "html"] },
-  "dsaf/tailwind-arbitrary": { domains: ["css", "jsx", "html"] },
-  "dsaf/tailwind-theme-contract": { domains: ["css", "jsx", "html"] },
-  "dsaf/waiver-reason-weak": { domains: ["css", "jsx", "html", "config"] },
-  "dsaf/waiver-expired": { domains: ["config"] },
-  "dsaf/waiver-malformed": { domains: ["css", "jsx", "html", "config"] },
-  "dsaf/token-skeleton-contrast": { domains: ["tokens"] },
-  "dsaf/no-unguarded-ime-keydown": { domains: ["jsx", "html"] },
-  "dsaf/disabled-cursor": { domains: ["css", "jsx", "html"] },
-  "dsaf/no-physical-properties": { domains: ["css", "jsx", "html"], requiresContext: { rtl: true } },
-  "dsaf/focus-outline-keyboard-only": { domains: ["css", "jsx", "html"] },
-  "dsaf/no-classname-clobber": { domains: ["jsx"] },
-  "dsaf/no-dark-variant-override": { domains: ["css", "jsx", "html"], requiresContext: { semanticTokens: true } },
-  "dsaf/no-spectral-tailwind-color": { domains: ["css", "jsx", "html"], requiresContext: { semanticTokens: true } },
-  "dsaf/token-role-mismatch": { domains: ["jsx", "html"], requiresContext: { semanticTokens: true } },
-  "dsaf/no-useless-hover": { domains: ["jsx", "html"] },
-  "dsaf/no-component-color-override": { domains: ["jsx"], requiresContext: { dsComponents: true } },
-  "dsaf/runtime-disabled-cursor": { domains: ["css", "jsx", "html"] },
-  "dsaf/craft-gray-on-color": { domains: ["css", "jsx", "html"] },
-  "dsaf/craft-concentric-radius": { domains: ["css", "jsx", "html"] },
-  "dsaf/craft-control-rhythm": { domains: ["css", "jsx", "html"] },
-  "dsaf/craft-cramped-padding": { domains: ["css", "jsx", "html"] },
-  "dsaf/craft-tight-leading": { domains: ["css", "jsx", "html"] },
-  "dsaf/craft-line-length": { domains: ["css", "jsx", "html"] },
-  "dsaf/craft-heading-skip": { domains: ["jsx", "html"] },
-  "dsaf/craft-tiny-text": { domains: ["css", "jsx", "html"] },
-  "dsaf/craft-text-occlusion": { domains: ["css", "jsx", "html"] },
-  "dsaf/craft-clipped-overflow": { domains: ["css", "jsx", "html"] },
-  "dsaf/multipage-inconsistency": { domains: ["jsx", "html"] },
-  "dsaf/deprecated-prop-used": { domains: ["jsx", "config"], requiresContext: { dsComponentsOrConfig: true } },
-  "dsaf/waiver-receipt-drift": { domains: ["config"] },
-  "dsaf/new-drift-finding": { domains: ["config"] },
-  "dsaf/semantic-orphan-var": { domains: ["tokens", "css"] },
-  "dsaf/unused-ignore": { domains: ["css", "jsx", "html", "config"] },
-  "dsaf/design-md-incomplete": { domains: ["design-md"] },
-  "dsaf/css-proliferation": { domains: ["css"] },
-  "dsaf/craft-heading-orphan": { domains: ["jsx", "html"] },
-  "dsaf/craft-justified-text": { domains: ["css", "jsx", "html"] },
-  "dsaf/craft-all-caps-body": { domains: ["css", "jsx", "html"] },
-  "dsaf/craft-edge-flush": { domains: ["css", "jsx", "html"] },
-  "dsaf/slop-ai-tell": { domains: ["css", "jsx", "html"] },
-  "dsaf/adoption-low": { domains: ["jsx"], requiresContext: { dsComponents: true } },
-  "dsaf/story-coverage-gap": { domains: ["jsx"], requiresContext: { modeS: true } },
-  "dsaf/design-md-broken-ref": { domains: ["design-md"] },
-  "dsaf/design-md-orphan-token": { domains: ["design-md"] },
-  "dsaf/design-md-token-like-ignored": { domains: ["design-md"] },
-  "dsaf/design-md-missing-primary": { domains: ["design-md"] },
-  "dsaf/design-md-invalid-color": { domains: ["design-md"] },
-  "dsaf/design-md-duplicate-key": { domains: ["design-md"] },
-  "dsaf/design-md-unquoted-hex": { domains: ["design-md"] },
-  "dsaf/design-md-section-order": { domains: ["design-md"] },
-  "dsaf/token-cvd-indistinct": { domains: ["tokens", "design-md"] },
-  "dsaf/token-grade-contrast": { domains: ["tokens"] },
-  "dsaf/ci-soft-skip": { domains: ["config"] },
-  "dsaf/provenance-stale": { domains: ["tokens", "config"] },
-  "dsaf/manifest-coverage-gap": { domains: ["config", "jsx"] },
-  "dsaf/runtime-focus-pixel-fail": { domains: ["css", "jsx", "html"] },
-  "dsaf/runtime-text-spacing-clip": { domains: ["css", "jsx", "html"] },
-  "dsaf/runtime-zoom-200-clip": { domains: ["css", "jsx", "html"] },
-  "dsaf/runtime-ios-input-zoom": { domains: ["css", "jsx", "html"] },
-  "dsaf/runtime-dark-light-patch": { domains: ["css", "jsx", "html", "tokens"] },
-  "dsaf/runtime-theme-scope-leak": { domains: ["css", "jsx", "html", "tokens"] },
-  "dsaf/runtime-diacritic-clip": { domains: ["css", "jsx", "html"] },
-  "dsaf/runtime-invalid-disabled-distinction": { domains: ["css", "jsx", "html", "tokens"] },
-  "dsaf/runtime-zero-js-fail": { domains: ["html", "jsx"] },
-  "dsaf/craft-accent-area-budget": { domains: ["css", "jsx", "html", "tokens"] },
-  "dsaf/rsc-barrel-use-client": { domains: ["jsx"], requiresContext: { modeS: true } },
-  "dsaf/registry-schema-invalid": { domains: ["config"], requiresContext: { modeS: true } },
-  "dsaf/optional-peer-leak": { domains: ["jsx"], requiresContext: { modeS: true } },
-  "dsaf/duplicate-animation-lib": { domains: ["config", "jsx"], requiresContext: { modeS: true } },
-  "dsaf/motion-raw-timing": { domains: ["css", "jsx"] },
-  "dsaf/bundle-gzip-budget": { domains: ["config", "css", "jsx"], requiresContext: { modeS: true } },
-  "dsaf/component-parity-gap": { domains: ["jsx"], requiresContext: { modeS: true } },
-  "dsaf/bilingual-parity-gap": { domains: ["config", "jsx"] },
-  "dsaf/llms-txt-missing": { domains: ["design-md", "config"], requiresContext: { modeS: true } },
-  "dsaf/runtime-reflow-400-overflow": { domains: ["css", "jsx", "html"] },
-  "dsaf/shadow-part-drift": { domains: ["css", "jsx", "html"] },
-  "dsaf/runtime-table-headers": { domains: ["jsx", "html"] },
-  "dsaf/a11y-image-alt": { domains: ["jsx", "html"] },
-  "dsaf/a11y-html-has-lang": { domains: ["jsx", "html"] },
-  "dsaf/a11y-document-title": { domains: ["jsx", "html"] },
-  "dsaf/a11y-label": { domains: ["jsx", "html"] },
-  "dsaf/a11y-select-name": { domains: ["jsx", "html"] },
-  "dsaf/a11y-click-events-have-key-events": { domains: ["jsx", "html"] },
-  "dsaf/a11y-interactive-supports-focus": { domains: ["jsx", "html"] },
-  "dsaf/a11y-positive-tabindex": { domains: ["jsx", "html"] },
-  "dsaf/a11y-no-autofocus": { domains: ["jsx", "html"] },
-  "dsaf/a11y-aria-roles": { domains: ["jsx", "html"] },
-  "dsaf/a11y-aria-props": { domains: ["jsx", "html"] },
-  "dsaf/a11y-aria-valid-attr-value": { domains: ["jsx", "html"] },
-  "dsaf/a11y-aria-required-attr": { domains: ["jsx", "html"] },
-  "dsaf/a11y-aria-hidden-focus": { domains: ["jsx", "html"] },
-  "dsaf/a11y-media-has-caption": { domains: ["jsx", "html"] },
-  "dsaf/a11y-frame-title": { domains: ["jsx", "html"] },
-  "dsaf/a11y-no-duplicate-id": { domains: ["jsx", "html"] },
-  "dsaf/a11y-nested-interactive": { domains: ["jsx", "html"] },
-  "dsaf/a11y-button-name": { domains: ["jsx", "html"] },
-  "dsaf/a11y-link-name": { domains: ["jsx", "html"] },
-  "dsaf/a11y-anchor-is-valid": { domains: ["jsx", "html"] },
-  "dsaf/a11y-autocomplete-valid": { domains: ["jsx", "html"] },
-  "dsaf/a11y-table-headers": { domains: ["jsx", "html"] },
-  "dsaf/a11y-landmark-unique": { domains: ["jsx", "html"] },
-  "dsaf/a11y-landmark-main": { domains: ["jsx", "html"] },
-  "dsaf/a11y-heading-order": { domains: ["jsx", "html"] },
-};
-
-export const RULE_DOMAIN_META = mergeModuleEntries(LEGACY_RULE_DOMAIN_META, MODULE_RULES, domainEntryOf, "RULE_DOMAIN_META");
+export const RULE_DOMAIN_META = buildCatalog(domainEntryOf);
 attachCustomCatalog(RULE_DOMAIN_META, domainEntryOf);
 
 const TIER_ORDER = { floor: 0, reflex: 1, finish: 2 };
@@ -356,6 +180,7 @@ function collectSafeRepoFiles(absRoot, maxFiles = 3000) {
   const visitedFiles = new Set();
   const relFiles = [];
   const queue = [{ dir: absRoot, real: rootReal }];
+  const isExcluded = inventoryExclusions(absRoot);
 
   while (queue.length > 0 && relFiles.length < maxFiles) {
     const { dir } = queue.shift();
@@ -367,9 +192,6 @@ function collectSafeRepoFiles(absRoot, maxFiles = 3000) {
     }
     for (const entry of entries) {
       if (relFiles.length >= maxFiles) break;
-      if (SKIP_DIRS.has(entry.name)) continue;
-      if (entry.isDirectory() && entry.name.startsWith(".") && entry.name !== ".storybook") continue;
-
       const full = join(dir, entry.name);
       const isSym = entry.isSymbolicLink();
       let isDir = entry.isDirectory();
@@ -388,7 +210,8 @@ function collectSafeRepoFiles(absRoot, maxFiles = 3000) {
       } else {
         realEntry = safeReal(full);
       }
-      const rel = relative(absRoot, full).replace(/\\/g, "/");
+      const rel = slashPath(relative(absRoot, full));
+      if (isExcluded(rel, isDir) || (isSym && isExcluded(slashPath(relative(rootReal, realEntry)), isDir))) continue;
       if (isDir) {
         const key = normCmp(realEntry);
         if (!visitedDirs.has(key)) {
@@ -621,7 +444,7 @@ function inspectComponents(relFiles, recon, hookCtx) {
     if (!isExplicitCompZone && !matchesSourcePrefix) continue;
 
     compFiles.push(r);
-    const parent = dirname(r).replace(/\\/g, "/");
+    const parent = slashPath(dirname(r));
     if (parent && parent !== ".") zonesSet.add(parent);
     const base = basename(r, extname(r));
     if (base && !/^index$/i.test(base)) {
@@ -779,7 +602,7 @@ function gatherRepoSnapshot(targetPath) {
  * `css`, `jsx`, `tokens`, `design-md`, `html`, `config`.
  */
 export function classifyFilePath(relPath) {
-  const norm = String(relPath || "").replace(/\\/g, "/").replace(/^\.\//, "");
+  const norm = slashPath(String(relPath || "")).replace(/^\.\//, "");
   const base = basename(norm);
   const lowerBase = base.toLowerCase();
   const lowerNorm = norm.toLowerCase();
@@ -845,6 +668,7 @@ function resolveTargetRuleSet(absRoot, opts = {}) {
   if (customCfg === undefined) {
     try {
       customCfg = loadConfig(absRoot);
+      ciReport.noticeUnknownConfigIds(customCfg);
     } catch {
       customCfg = null;
     }
@@ -944,14 +768,11 @@ export function buildDsManifest(targetPath = ".", opts = {}) {
 }
 
 function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
-  const ref = String(diffBase ?? "").trim();
-  if (!ref || ref.startsWith("-") || ref.includes("\0") || /\s/.test(ref)) {
-    throw new Error(`Invalid git base ref: ${JSON.stringify(diffBase)}`);
-  }
+  const ref = assertSafeGitRef(diffBase, "git base");
 
   const primary = runSafeGit(
     absRoot,
-    ["-c", "core.quotepath=false", "diff", "--relative", "--name-only", "--diff-filter=ACMRTUXB", ref, "--", "."],
+    ["-c", "core.quotepath=false", "diff", "--relative", "--name-only", "--diff-filter=ACMRTUXB", resolveGitRef(absRoot, ref, "git base") || ref, "--", "."],
     { maxBuffer: 10 * 1024 * 1024 }
   );
   if (!primary.error && primary.status === 0) {
@@ -995,7 +816,7 @@ function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
   if (!statusRes.error && statusRes.status === 0) {
     const prefixRes = runSafeGit(absRoot, ["rev-parse", "--show-prefix"], { maxBuffer: 1024 * 1024 });
     const showPrefix =
-      !prefixRes.error && prefixRes.status === 0 ? String(prefixRes.stdout || "").trim().replace(/\\/g, "/").replace(/^\/+/, "") : "";
+      !prefixRes.error && prefixRes.status === 0 ? slashPath(String(prefixRes.stdout || "").trim()).replace(/^\/+/, "") : "";
     const files = [];
     for (const line of String(statusRes.stdout || "").split(/\r?\n/)) {
       if (!line || line.length < 4) continue;
@@ -1003,7 +824,7 @@ function resolveDiffChangedPaths(absRoot, diffBase, fallbackDiffText = null) {
       const arrowIdx = p.indexOf(" -> ");
       if (arrowIdx !== -1) p = p.slice(arrowIdx + 4).trim();
       if (p.startsWith('"') && p.endsWith('"')) p = p.slice(1, -1);
-      p = p.replace(/\\/g, "/");
+      p = slashPath(p);
       if (showPrefix && p.startsWith(showPrefix)) p = p.slice(showPrefix.length);
       if (p && p !== ".." && !p.startsWith("../")) files.push(p);
     }
@@ -1038,7 +859,7 @@ function validateAndNormalizeInputPaths(absRoot, rootReal, rawPaths) {
       if (/escapes repository root/.test(String(err?.message))) throw new Error(`Path '${trimmed}' escapes the target repository root: ${candidate}`);
       throw err;
     }
-    const relPosix = relative(rootReal, canonFile).replace(/\\/g, "/");
+    const relPosix = slashPath(relative(rootReal, canonFile));
     if (!relPosix || relPosix === "." || relPosix === ".." || relPosix.startsWith("../")) {
       throw new Error(`Path escapes target repository root: ${trimmed}`);
     }
@@ -1298,7 +1119,7 @@ export function auditComponentParity(rootDir, opts = {}) {
     return { applicable: false, mode, totalComponents: 0, fullParityCount: 0, components: [], findings: [], passed: true };
   }
 
-  const PARITY_SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", "coverage"]);
+  const isExcluded = inventoryExclusions(absRoot, { config: opts.config });
   const allFiles = [];
   if (Array.isArray(opts.precollectedFiles)) {
     for (const item of opts.precollectedFiles) {
@@ -1309,10 +1130,10 @@ export function auditComponentParity(rootDir, opts = {}) {
       if (!real || !isWithinRootDir(rootReal, real)) continue;
       const relRaw = resolvePrecollectedRel(absRoot, rootReal, rawAbs, real);
       if (!relRaw) continue;
-      const rel = relRaw.replace(/\\/g, "/");
+      const rel = slashPath(relRaw);
       const segs = rel.split("/");
       if (segs.length > 9) continue;
-      if (segs.slice(0, -1).some((s) => PARITY_SKIP_DIRS.has(s))) continue;
+      if (isExcluded(rel)) continue;
       try {
         if (!statSync(real).isFile()) continue;
       } catch {
@@ -1320,9 +1141,9 @@ export function auditComponentParity(rootDir, opts = {}) {
       }
       const realRelRaw = relFromRootPreservingCase(rootReal, real);
       if (!realRelRaw || realRelRaw === "." || realRelRaw === ".." || realRelRaw.startsWith(`..${sep}`) || isAbsolute(realRelRaw)) continue;
-      const realRel = realRelRaw.replace(/\\/g, "/");
+      const realRel = slashPath(realRelRaw);
       if (normCmp(rel) !== normCmp(realRel)) continue;
-      if (realRel.split("/").slice(0, -1).some((s) => PARITY_SKIP_DIRS.has(s))) continue;
+      if (isExcluded(realRel)) continue;
       allFiles.push(rel);
     }
   } else {
@@ -1335,8 +1156,9 @@ export function auditComponentParity(rootDir, opts = {}) {
         return;
       }
       for (const ent of entries) {
-        if (PARITY_SKIP_DIRS.has(ent.name)) continue;
         const full = join(dirAbs, ent.name);
+        const rel = slashPath(relative(absRoot, full));
+        if (isExcluded(rel, ent.isDirectory())) continue;
         try {
           const real = (realpathSync.native || realpathSync)(full);
           if (!isWithinRootDir(rootReal, real)) continue;
@@ -1344,7 +1166,7 @@ export function auditComponentParity(rootDir, opts = {}) {
           continue;
         }
         if (ent.isDirectory()) walk(full, depth + 1);
-        else if (ent.isFile()) allFiles.push(relative(absRoot, full).replace(/\\/g, "/"));
+        else if (ent.isFile()) allFiles.push(rel);
       }
     };
     walk(absRoot);
@@ -1573,7 +1395,7 @@ export function auditBilingualParity(rootDir, _opts = {}) {
           if (!parsed) continue;
           const loc = ent.name.replace(/\.json$/i, "");
           const keys = flattenKeys(parsed);
-          const existing = localeMap.get(loc) || { file: relative(absRoot, fp).replace(/\\/g, "/"), keys: new Set() };
+          const existing = localeMap.get(loc) || { file: slashPath(relative(absRoot, fp)), keys: new Set() };
           for (const k of keys) existing.keys.add(k);
           localeMap.set(loc, existing);
         } else if (ent.isDirectory()) {
@@ -1582,7 +1404,7 @@ export function auditBilingualParity(rootDir, _opts = {}) {
           if (subLst.isSymbolicLink() || !subLst.isDirectory()) continue;
           const subReal = (realpathSync.native || realpathSync)(subDir);
           if (!isWithinRootDir(rootReal, subReal)) continue;
-          const existing = localeMap.get(ent.name) || { file: relative(absRoot, subDir).replace(/\\/g, "/"), keys: new Set() };
+          const existing = localeMap.get(ent.name) || { file: slashPath(relative(absRoot, subDir)), keys: new Set() };
           for (const sf of readdirSync(subReal)) {
             if (!sf.endsWith(".json")) continue;
             const fp = join(subReal, sf);
@@ -1620,6 +1442,7 @@ export function auditBilingualParity(rootDir, _opts = {}) {
         line: 1,
         locale: loc,
         missingCount: missing.length,
+        defectCount: missing.length,
         message: `Locale '${loc}' is missing ${missing.length} translation key(s): ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? "..." : ""}.`,
       });
     }
@@ -1649,9 +1472,9 @@ function findLlmsRoute(absRoot, rootReal, precollectedFiles) {
       const real = (typeof item === "object" && item?.real) || safeRealStrict(rawAbs);
       if (!real || !isWithinRootDir(rootReal, real)) continue;
       const relRaw = resolvePrecollectedRel(absRoot, rootReal, rawAbs, real);
-      const rel = relRaw ? relRaw.replace(/\\/g, "/") : "";
+      const rel = relRaw ? slashPath(relRaw) : "";
       const realRelRaw = relFromRootPreservingCase(rootReal, real);
-      const realRel = realRelRaw ? realRelRaw.replace(/\\/g, "/") : "";
+      const realRel = realRelRaw ? slashPath(realRelRaw) : "";
       if (
         rel &&
         rel !== "." &&
@@ -1668,7 +1491,7 @@ function findLlmsRoute(absRoot, rootReal, precollectedFiles) {
     }
     return null;
   }
-  const skip = new Set([".git", "node_modules", "dist", "build", "coverage", ".next", "out"]);
+  const isExcluded = inventoryExclusions(absRoot);
   const walk = (dirAbs, depth) => {
     if (depth > 8) return null;
     const dirReal = safeRealStrict(dirAbs);
@@ -1680,13 +1503,14 @@ function findLlmsRoute(absRoot, rootReal, precollectedFiles) {
       return null;
     }
     for (const ent of entries) {
-      if (!ent.isDirectory() || ent.isSymbolicLink() || skip.has(ent.name)) continue;
+      if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
       const full = join(dirAbs, ent.name);
+      if (isExcluded(slashPath(relative(absRoot, full)), true)) continue;
       if (/^llms(?:-full)?\.txt$/i.test(ent.name)) {
         const route = ["route.ts", "route.js", "route.mts", "route.mjs", "route.tsx", "route.jsx"].find((f) =>
           isSafeRegularFileWithinRoot(absRoot, rootReal, join(full, f))
         );
-        if (route) return relative(absRoot, join(full, route)).replace(/\\/g, "/");
+        if (route) return slashPath(relative(absRoot, join(full, route)));
       }
       const hit = walk(full, depth + 1);
       if (hit) return hit;

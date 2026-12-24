@@ -1,5 +1,5 @@
 /** dsaf/a11y-area-alt: an image-map `<area href>` is a link and needs a text alternative (WCAG 1.1.1, 2.4.4). */
-import { attrHasValue, attrIsTrue, defineRule } from "../rule-api.mjs";
+import { attrHasValue, defineRule } from "../rule-api.mjs";
 
 export default defineRule({
   meta: {
@@ -24,7 +24,7 @@ export default defineRule({
       element(node) {
         if (!node.isNative || node.tag !== "area" || node.hasSpread) return;
         const { byBase } = node;
-        if (!byBase.has("href") || attrIsTrue(byBase.get("aria-hidden"))) return;
+        if (!byBase.has("href") || node.isHidden) return;
         if (["alt", "aria-label", "aria-labelledby", "title"].some((a) => attrHasValue(byBase.get(a)))) return;
         context.report({ node, message: "Linked `<area>` has no `alt` text; describe where the region links to." });
       },

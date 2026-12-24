@@ -18,6 +18,7 @@ import {
   applyGateProfile,
   applyIgnores,
   applyVendoredDemotion,
+  assertFlagsRespectLocks,
   assertGateProfile,
   assertWritableOutputFile,
   collectWaiverCustomRules,
@@ -27,26 +28,30 @@ import {
   escMdProseCell,
   escMdProseInline,
   exitAfterStdoutFlush,
-  findBalancedDelimEndSimple,
-  findScriptCloseRaw,
   formatMdCodeSpan,
   formatVendoredSummary,
-  hasSortedSpanAt,
-  isCtrlParenAt,
   isDirectCliEntry,
   loadWaivers,
   matchStarWildcard,
+  parseRuleSet,
+  vendoredFilesSection,
+  writeValidatedOutputFile,
+  noticeUnknownConfigIds,
+} from "./ci-report.mjs";
+import {
+  findBalancedDelimEndSimple,
+  findScriptCloseRaw,
+  hasSortedSpanAt,
+  isCtrlParenAt,
   mergeSortedSpans,
   offsetToLine,
-  parseRuleSet,
+  offsetToLineAndColumn,
   quotedEscLen,
   scanMarkupContexts,
   scanStaticImportsLinear,
   skipJsRegexInExpr,
   stripCommentsPreservingLines,
-  vendoredFilesSection,
-  writeValidatedOutputFile,
-} from "./ci-report.mjs";
+} from "./lib/source-lexer.mjs";
 import {
   decodeSourceBytes,
   maskTailwindQuotedContentPreservingLines,
@@ -56,45 +61,24 @@ import {
 import { SCOPED_DS_PACKAGE_RE, WELL_KNOWN_DS_PACKAGE_RE, analyzeDirectory, classifyDesignSystemMode, extractWorkspaceGlobsFromRoot, isDesignSystemLibraryName, resolveWorkspacePackageRels } from "./recon.mjs";
 import { applyConfigRules, compileLinearGlob, ignoreMatcher, isDsafGeneratedFile, loadEffectiveConfig } from "./config.mjs";
 import { syncCustomRules } from "./custom-rules.mjs";
+import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { slashPath } from "./lib/fs-safe.mjs";
 
 export const ADOPTION_VERSION = DSAF_VERSION;
 
 const CODE_EXTS = new Set([".jsx", ".tsx", ".vue", ".svelte"]);
 const RESOLVABLE_CODE_EXTS = [".tsx", ".jsx", ".ts", ".js", ".vue", ".svelte", ".mts", ".cts", ".mjs", ".cjs"];
 const STORY_FILE_RE = /\.stories\.(?:js|jsx|ts|tsx|mdx)$/i;
-const TEST_OR_FIXTURE_RE =
-  /(?:\.test\.|\.spec\.|__tests__\/|__mocks__\/|__fixtures__\/|(?:^|\/)(?:tests?|specs?|fixtures?|e2e|cypress|playwright|storybook-static|_audit|_vendor|vendor|coverage)\/|\.d\.ts$)/i;
+// Not product components for the adoption counts, next to the shared "test" and "vendor" classes of default-exclusions.mjs.
+const TEST_SUPPORT_RE = /__mocks__\/|(?:^|\/)(?:specs?|e2e|cypress|playwright)\/|\.d\.ts$/i;
+/** defaultExclusions for this scan (.storybook holds story setup it reads), and the test for a file it does not count. */
+const adoptionExclusions = (root, config) => defaultExclusions(root, { config, keepDirs: [".storybook"] });
+const isTestOrVendorFile = (exclusionClass, rel) => TEST_SUPPORT_RE.test(rel) || ["test", "vendor"].includes(exclusionClass(rel));
 
 const RAW_HTML_INTERACTIVE_TAGS = new Set(["button", "input", "select", "textarea", "dialog", "table"]);
 const RAW_HTML_ORDER = ["button", "input", "select", "textarea", "dialog", "table"];
-
-const SKIP_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  "storybook-static",
-  "_audit",
-  "_vendor",
-  "_site",
-  "src-tauri",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".turbo",
-  ".vite",
-  "coverage",
-  "playwright-report",
-  "test-results",
-  "audit-output",
-  "dsaf-audit-output",
-  "draft",
-  "__pycache__",
-  ".venv",
-  ".cache",
-]);
 
 const TW_NON_COLOR_BG_RE =
   /^bg-(?:none|auto|cover|contain|fixed|local|scroll|center|top|bottom|left|right|left-top|left-bottom|right-top|right-bottom|repeat(?:-x|-y|-round|-space)?|no-repeat|clip-(?:border|padding|content|text)|origin-(?:border|padding|content)|blend-[a-z0-9-]+|gradient-to-[a-z]+|linear-(?:to-[a-z]+|\d+)|radial|conic|size-[a-z0-9_[\]-]+|position-[a-z0-9_[\]-]+)$/i;
@@ -198,7 +182,7 @@ function relFromRootPreservingCase(rootPath, targetPath) {
 }
 
 function toPosix(p) {
-  return String(p || "").replace(/\\/g, "/");
+  return slashPath(String(p || ""));
 }
 
 function isPlainObject(v) {
@@ -509,6 +493,9 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
   }
 
   const rootReal = canonSimple(scanRoot);
+  const exclusionClass = adoptionExclusions(scanRoot, opts.config);
+  // Build and tool output only: test and vendor files are collected and counted as skipped, demos count as usage.
+  const isOutput = (rel, isDir = false) => exclusionClass(rel, isDir) === "output";
   if (Array.isArray(opts.precollectedFiles)) {
     const visitedFiles = new Set();
     const files = [];
@@ -524,14 +511,12 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
       }
       if (!relRaw || relRaw === "." || relRaw === ".." || relRaw.startsWith(`..${sep}`) || isAbsolute(relRaw)) continue;
       const rel = toPosix(relRaw);
-      const dirSegs = rel.split("/").slice(0, -1);
-      if (dirSegs.some((seg) => SKIP_DIRS.has(seg))) continue;
-      if (dirSegs.some((seg) => seg.startsWith(".") && seg !== ".storybook")) continue;
+      if (isOutput(posix.dirname(rel), true)) continue;
       const realFile = (typeof item === "object" && item?.real) || safeReal(abs);
       if (!realFile || !isWithinDir(rootReal, realFile)) continue;
       if (isConfigIgnoredAbs(abs) || isConfigIgnoredAbs(realFile)) continue;
       const realRel = toPosix(relative(rootReal, realFile));
-      if (realRel.split("/").slice(0, -1).some((seg) => SKIP_DIRS.has(seg))) continue;
+      if (isOutput(posix.dirname(realRel), true)) continue;
       const fKey = normCmp(realFile);
       const isSym =
         Boolean(item && typeof item === "object" && item.isSymlink) ||
@@ -574,7 +559,7 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
     }
 
     for (const entry of entries) {
-      if (SKIP_DIRS.has(entry.name)) continue;
+      if (entry.name === ".git" || entry.name === "node_modules") continue;
       const full = join(dir, entry.name);
       const isSym = entry.isSymbolicLink();
       let isDir = entry.isDirectory();
@@ -592,11 +577,11 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
         }
       }
       if (isDir) {
-        if (entry.name.startsWith(".") && entry.name !== ".storybook") continue;
+        if (isOutput(toPosix(relative(scanRoot, full)), true)) continue;
         const realEntryDir = resolvedEntry || safeReal(full);
         if (!isWithinDir(rootReal, realEntryDir)) continue;
         const realDirRel = toPosix(relative(rootReal, realEntryDir));
-        if (realDirRel.split("/").some((seg) => SKIP_DIRS.has(seg))) continue;
+        if (isOutput(realDirRel, true)) continue;
         if (isSym) symQueue.push({ dir: full });
         else queue.push({ dir: full });
         continue;
@@ -607,7 +592,7 @@ function collectWorkspaceFiles(scanRoot, isSingleFile, opts = {}) {
       if (isConfigIgnoredAbs(full) || isConfigIgnoredAbs(realFile)) continue;
       if (isDsafGeneratedFile(full)) continue; // DSAF's own report or artifact is not project content
       const realRel = toPosix(relative(rootReal, realFile));
-      if (realRel.split("/").slice(0, -1).some((seg) => SKIP_DIRS.has(seg))) continue;
+      if (isOutput(posix.dirname(realRel), true)) continue;
       const rel = toPosix(relative(scanRoot, full));
       const fKey = normCmp(realFile);
       if (isSym) {
@@ -2640,16 +2625,7 @@ export function scanAdoption(targetPath, opts = {}) {
   if (opts.gateVendored !== undefined && opts.gateVendored !== null && typeof opts.gateVendored !== "boolean") {
     throw new Error("Option 'gateVendored' must be a boolean when provided.");
   }
-  if (
-    opts.config?.locked?.includes("gateVendored") &&
-    opts.gateVendored !== undefined &&
-    opts.gateVendored !== null &&
-    Boolean(opts.gateVendored) !== Boolean(opts.config.gateVendored)
-  ) {
-    throw new Error(
-      `gateVendored '${Boolean(opts.gateVendored)}' conflicts with "gateVendored": ${opts.config.gateVendored ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`
-    );
-  }
+  assertFlagsRespectLocks(opts.config, { gateVendored: opts.gateVendored });
   const readTextFn = typeof opts.readText === "function" ? opts.readText : null;
   const effectiveMaxFileBytes =
     typeof opts.maxFileBytes === "number" && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes >= 0
@@ -2673,18 +2649,14 @@ export function scanAdoption(targetPath, opts = {}) {
   let reconResult = opts.recon || null;
   if (!explicitMode && !reconResult && !isSingleFile) {
     try {
-      reconResult = analyzeDirectory(
-        absRoot,
-        opts.precollectedFiles || readTextFn
-          ? { precollectedFiles: opts.precollectedFiles, readText: readTextFn }
-          : undefined
-      );
+      reconResult = analyzeDirectory(absRoot, { precollectedFiles: opts.precollectedFiles, readText: readTextFn, config: opts.config });
     } catch {
       reconResult = null;
     }
   }
   const detectedMode = explicitMode || reconResult?.recommendedMode || "P";
 
+  const exclusionClass = adoptionExclusions(scanRoot, opts.config);
   const codeFiles = [];
   const storyFiles = [];
   const protectedSkipped = [];
@@ -2695,7 +2667,7 @@ export function scanAdoption(targetPath, opts = {}) {
       protectedSkipped.push(f.rel);
       continue;
     }
-    if (TEST_OR_FIXTURE_RE.test(f.rel)) {
+    if (isTestOrVendorFile(exclusionClass, f.rel)) {
       testSkippedCount++;
       continue;
     }
@@ -2738,7 +2710,7 @@ export function scanAdoption(targetPath, opts = {}) {
 
   // Helper to judge whether a file path is a candidate DS component module for Mode S Story Coverage
   const isModeSComponentCandidate = (relPath) => {
-    if (TEST_OR_FIXTURE_RE.test(relPath) || STORY_FILE_RE.test(relPath)) return false;
+    if (isTestOrVendorFile(exclusionClass, relPath) || STORY_FILE_RE.test(relPath)) return false;
     const ext = extname(relPath).toLowerCase();
     if (!CODE_EXTS.has(ext) && ext !== ".ts" && ext !== ".js") return false;
     if (/(?:^|\/)(?:use[A-Z][^/]*|utils?|helpers?|types?|constants?|tokens?|styles?|cn|theme)\.[^.]+$/i.test(relPath)) return false;
@@ -3180,7 +3152,7 @@ export function scanAdoption(targetPath, opts = {}) {
             attr.valueKind === "expr" ||
             (ext === ".vue" && (attr.rawName === ":class" || attr.rawName === "v-bind:class"));
           const strCandidates = isClassExpr ? extractStringLiteralsFromExpr(attr.valueText) : [attr.valueText];
-          tagClassOverrideTokens.push(...findMatchingClassOverrideTokens(strCandidates));
+          for (const item of findMatchingClassOverrideTokens(strCandidates)) tagClassOverrideTokens.push(item);
         }
 
         if (norm.propName) {
@@ -3193,7 +3165,7 @@ export function scanAdoption(targetPath, opts = {}) {
           if (depHit) {
             deprecatedPropHits++;
             compEntry.deprecatedPropHits++;
-            const line = offsetToLine(cleanComments, attr.offset);
+            const { line, column } = offsetToLineAndColumn(cleanComments, attr.offset);
             const detail = {
               component: dsMatch.canonicalName,
               prop: depHit.prop,
@@ -3206,6 +3178,7 @@ export function scanAdoption(targetPath, opts = {}) {
             fileDeprecatedFindings.push({
               file: f.rel,
               line,
+              column,
               ruleId: "dsaf/deprecated-prop-used",
               tier: "reflex",
               severity: "warning",
@@ -3263,10 +3236,11 @@ export function scanAdoption(targetPath, opts = {}) {
         profile: effProfile,
         ruleSet: effRuleSet,
         config: opts?.config,
+        onOff: opts?.onOff,
       });
-      allActiveFindings.push(...applied.active);
-      allWaivedFindings.push(...applied.waived);
-      if (applied.unusedIgnores?.length) allUnusedIgnores.push(...applied.unusedIgnores);
+      for (const item of applied.active) allActiveFindings.push(item);
+      for (const item of applied.waived) allWaivedFindings.push(item);
+      if (applied.unusedIgnores?.length) for (const item of applied.unusedIgnores) allUnusedIgnores.push(item);
     }
   }
 
@@ -3423,17 +3397,17 @@ export function scanAdoption(targetPath, opts = {}) {
     maxFileBytes: effectiveMaxFileBytes,
   });
   if (engineeringDiscipline.findings.length > 0) {
-    allActiveFindings.push(...engineeringDiscipline.findings);
+    for (const item of engineeringDiscipline.findings) allActiveFindings.push(item);
   }
 
   let vendored = new Map();
   let vendoredMoved = 0;
   if (shouldApplyPolicy) {
     if (opts.config !== undefined) syncCustomRules(opts.config);
-    let gated = applyGateProfile(allActiveFindings, effProfile, { ruleSet: effRuleSet });
-    let gatedWaived = applyGateProfile(allWaivedFindings, effProfile, { ruleSet: effRuleSet });
+    let gated = applyGateProfile(allActiveFindings, effProfile, { ruleSet: effRuleSet, config: opts.config });
+    let gatedWaived = applyGateProfile(allWaivedFindings, effProfile, { ruleSet: effRuleSet, config: opts.config });
     if (opts.config) {
-      gated = applyConfigRules(gated, opts.config);
+      gated = applyConfigRules(gated, opts.config, opts.onOff);
       gatedWaived = applyConfigRules(gatedWaived, opts.config);
     }
     const gateVendored =
@@ -3488,7 +3462,7 @@ export function scanAdoption(targetPath, opts = {}) {
       });
       gated = cw.active;
       if (cw.waived.length > 0) {
-        gatedWaived.push(...cw.waived);
+        for (const item of cw.waived) gatedWaived.push(item);
         if (vendored && vendored.size > 0) {
           for (const wf of cw.waived) {
             if (typeof wf?.demotedBy === "string" && wf.demotedBy.startsWith("vendored:")) {
@@ -3501,9 +3475,9 @@ export function scanAdoption(targetPath, opts = {}) {
       }
     }
     allActiveFindings.length = 0;
-    allActiveFindings.push(...gated);
+    for (const item of gated) allActiveFindings.push(item);
     allWaivedFindings.length = 0;
-    allWaivedFindings.push(...gatedWaived);
+    for (const item of gatedWaived) allWaivedFindings.push(item);
   }
   const unusedOff = opts.config?.rules?.["dsaf/unused-ignore"] === "off";
   const malformedOff = opts.config?.rules?.["dsaf/waiver-malformed"] === "off";
@@ -3812,7 +3786,8 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
   const bundleOverages = [];
   const animationFamilies = new Set();
 
-  const MODE_S_SKIP_DIRS = new Set([".git", "node_modules", ".dsaf", "coverage", "dist", "build", ".next", "storybook-static"]);
+  const exclusionClass = adoptionExclusions(absRoot, opts.config);
+  const isOutputDir = (rel) => exclusionClass(rel, true) === "output";
   const walk = (dirAbs, depth = 0, skipBuild = true) => {
     if (depth > 8) return [];
     let entries = [];
@@ -3823,9 +3798,9 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
     }
     const out = [];
     for (const ent of entries) {
-      if (ent.name === ".git" || ent.name === "node_modules" || ent.name === ".dsaf" || ent.name === "coverage") continue;
-      if (skipBuild && (ent.name === "dist" || ent.name === "build" || ent.name === ".next" || ent.name === "storybook-static")) continue;
+      if (ent.name === ".git" || ent.name === "node_modules" || ent.name === ".dsaf") continue;
       const full = join(dirAbs, ent.name);
+      if (skipBuild && ent.isDirectory() && isOutputDir(toPosix(relative(absRoot, full)))) continue;
       try {
         const real = (realpathSync.native || realpathSync)(full);
         const ciFs = process.platform === "darwin" || process.platform === "win32";
@@ -3834,7 +3809,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       } catch {
         continue;
       }
-      if (ent.isDirectory()) out.push(...walk(full, depth + 1, skipBuild));
+      if (ent.isDirectory()) for (const item of walk(full, depth + 1, skipBuild)) out.push(item);
       else if (ent.isFile()) out.push(full);
     }
     return out;
@@ -3857,7 +3832,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       const rel = toPosix(relRaw);
       const segs = rel.split("/");
       if (segs.length > 9) continue;
-      if (segs.slice(0, -1).some((s) => MODE_S_SKIP_DIRS.has(s))) continue;
+      if (isOutputDir(posix.dirname(rel))) continue;
       const real = (typeof item === "object" && item?.real) || safeReal(abs);
       if (!real || !isWithinDir(rootReal, real)) continue;
       const realRelRaw = relFromRootPreservingCase(rootReal, real);
@@ -3865,7 +3840,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       const realRel = toPosix(realRelRaw);
       const realSegs = realRel.split("/");
       if (realSegs.length > 9) continue;
-      if (realSegs.slice(0, -1).some((s) => MODE_S_SKIP_DIRS.has(s))) continue;
+      if (isOutputDir(posix.dirname(realRel))) continue;
       if (normCmp(rel) !== normCmp(realRel)) continue;
       try {
         if (!statSync(real).isFile()) continue;
@@ -3913,6 +3888,7 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
           severity: "warning",
           file: pkgRel,
           line: 1,
+          defectCount: fams.length,
           message: `Mode S package declares ${fams.length} competing animation libraries (${fams.join(", ")}); standardize on one motion runtime or CSS motion tokens.`,
         });
       }
@@ -3935,13 +3911,14 @@ export function auditModeSEngineeringDiscipline(rootDir, opts = {}) {
       severity: "warning",
       file: existsSync(join(absRoot, "package.json")) ? "package.json" : animPkgFile || "package.json",
       line: 1,
+      defectCount: fams.length,
       message: `Mode S repository declares ${fams.length} competing animation libraries (${fams.join(", ")}); standardize on one motion runtime or CSS motion tokens.`,
     });
   }
   pkgScopes.sort((a, b) => b.pkgDir.length - a.pkgDir.length);
 
   // 2. Barrel files ('use client' blanket directive + transitive optional-peer BFS graph)
-  const sourceFiles = nonBuildFiles.filter((p) => /\.(?:[cm]?[jt]sx?)$/i.test(p) && !TEST_OR_FIXTURE_RE.test(relative(absRoot, p).split(sep).join("/")));
+  const sourceFiles = nonBuildFiles.filter((p) => /\.(?:[cm]?[jt]sx?)$/i.test(p) && !isTestOrVendorFile(exclusionClass, toPosix(relative(absRoot, p))));
   const sourceSet = new Set(sourceFiles);
   const sourceContentMap = new Map();
   const seenPeerLeaks = new Set();
@@ -4391,22 +4368,8 @@ function main() {
       configPath: values.config !== undefined ? resolve(values.config) : null,
       fallbackDir: realRootDir,
     });
-    if (cfg?.locked?.includes("profile") && values.profile !== undefined && values.profile !== cfg.profile) {
-      throw new Error(`--profile ${values.profile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
-    }
-    if (cfg?.locked?.includes("ruleSet") && values["rule-set"] !== undefined) {
-      const reqRs = parseRuleSet(values["rule-set"])?.join(".");
-      const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
-      if (reqRs !== cfgRs) {
-        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
-      }
-    }
-    if (cfg?.locked?.includes("maxFileSize") && reqMaxBytes !== undefined && reqMaxBytes !== cfg.maxFileSize) {
-      throw new Error(`--max-file-size ${reqMaxBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
-    }
-    if (cfg?.locked?.includes("gateVendored") && values["gate-vendored"] && cfg.gateVendored !== true) {
-      throw new Error(`--gate-vendored conflicts with "gateVendored": ${cfg.gateVendored ?? "unset"}, locked by ${cfg.path || "config"}`);
-    }
+    assertFlagsRespectLocks(cfg, { profile: values.profile, ruleSet: values["rule-set"], maxFileSize: reqMaxBytes, gateVendored: values["gate-vendored"] || undefined }, "cli");
+    noticeUnknownConfigIds(cfg);
     syncCustomRules(cfg);
     const waiverCustomRules = collectWaiverCustomRules([cfgBaseDir, realRootDir], cfg?.customRules);
     const waiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};

@@ -1,5 +1,5 @@
 /**
- * Shared markup lexing helpers (zero external dependencies), used by ci-report.mjs and dsaf-hook.mjs.
+ * Shared markup lexing helpers (zero external dependencies), used by source-lexer.mjs and dsaf-hook.mjs.
  */
 
 /**

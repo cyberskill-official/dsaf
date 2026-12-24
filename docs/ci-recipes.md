@@ -1,6 +1,6 @@
 # Continuous Integration Recipes
 
-Every Continuous Integration recipe below pins `@cyberskill/dsaf@2026.12.15`, archives standard machine-readable reports, and fails the pipeline cleanly on [exit codes](exit-codes.md) `1`, `2`, and `3`.
+Every Continuous Integration recipe below pins `@cyberskill/dsaf@2026.12.16`, archives standard machine-readable reports, and fails the pipeline cleanly on [exit codes](exit-codes.md) `1`, `2`, and `3`.
 
 ## Common reporting flags (`dsaf check` and `dsaf audit`)
 
@@ -13,7 +13,7 @@ Every Continuous Integration recipe below pins `@cyberskill/dsaf@2026.12.15`, ar
 | `--wcag-summary <file.json\|file.md>` | Breakdown by Web Content Accessibility Guidelines (WCAG) success criterion, noting untested criteria explicitly. |
 | `--fail-on floor\|reflex\|finish\|none` | Minimum severity tier that fails the pipeline (default `floor`). |
 
-Static audits require **Node.js 20 or later** and nothing else. npm update checks are disabled automatically when `CI=true`; for platforms that do not export `CI=true`, set `DSAF_OFFLINE=1` ([Network and Privacy](network-and-privacy.md)). When installing from an internal registry, add `@cyberskill/dsaf` as a dev dependency and invoke `npx dsaf` instead of `npx -y @cyberskill/dsaf@2026.12.15`.
+Static audits require **Node.js 20 or later** and nothing else. npm update checks are disabled automatically when `CI=true`; for platforms that do not export `CI=true`, set `DSAF_OFFLINE=1` ([Network and Privacy](network-and-privacy.md)). When installing from an internal registry, add `@cyberskill/dsaf` as a dev dependency and invoke `npx dsaf` instead of `npx -y @cyberskill/dsaf@2026.12.16`.
 
 ## GitHub Actions
 
@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: cyberskill-official/dsaf@v2026.12.15
+      - uses: cyberskill-official/dsaf@v2026.12.16
         with:
           target: .
           profile: wcag22-aa
@@ -76,7 +76,7 @@ jobs:
         with:
           node-version: 22
       - name: DSAF check
-        run: npx -y @cyberskill/dsaf@2026.12.15 check . --sarif dsaf.sarif --junit dsaf-junit.xml --metrics dsaf-metrics.json
+        run: npx -y @cyberskill/dsaf@2026.12.16 check . --sarif dsaf.sarif --junit dsaf-junit.xml --metrics dsaf-metrics.json
       - name: Upload SARIF
         if: always()
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
@@ -100,7 +100,7 @@ jobs:
 dsaf:
   image: node:22
   script:
-    - npx -y @cyberskill/dsaf@2026.12.15 check . --junit dsaf-junit.xml --gitlab-codequality gl-code-quality-report.json --sarif dsaf.sarif --metrics dsaf-metrics.json
+    - npx -y @cyberskill/dsaf@2026.12.16 check . --junit dsaf-junit.xml --gitlab-codequality gl-code-quality-report.json --sarif dsaf.sarif --metrics dsaf-metrics.json
   artifacts:
     when: always
     reports:
@@ -130,7 +130,7 @@ steps:
   - task: UseNode@1
     inputs:
       version: "22.x"
-  - script: npx -y @cyberskill/dsaf@2026.12.15 check . --junit $(Build.ArtifactStagingDirectory)/dsaf-junit.xml --sarif $(Build.ArtifactStagingDirectory)/dsaf.sarif --metrics $(Build.ArtifactStagingDirectory)/dsaf-metrics.json
+  - script: npx -y @cyberskill/dsaf@2026.12.16 check . --junit $(Build.ArtifactStagingDirectory)/dsaf-junit.xml --sarif $(Build.ArtifactStagingDirectory)/dsaf.sarif --metrics $(Build.ArtifactStagingDirectory)/dsaf-metrics.json
     displayName: DSAF check
   - task: PublishTestResults@2
     condition: succeededOrFailed()
@@ -164,7 +164,7 @@ pipeline {
         script {
           def code = sh(
             returnStatus: true,
-            script: 'npx -y @cyberskill/dsaf@2026.12.15 check . --junit dsaf-junit.xml --sarif dsaf.sarif --metrics dsaf-metrics.json'
+            script: 'npx -y @cyberskill/dsaf@2026.12.16 check . --junit dsaf-junit.xml --sarif dsaf.sarif --metrics dsaf-metrics.json'
           )
           if (code == 1) {
             error('DSAF: gate failed — review findings report')
@@ -211,7 +211,7 @@ jobs:
       - name: DSAF check (changed lines only)
         env:
           BASE_REF: ${{ github.base_ref }}
-        run: npx -y @cyberskill/dsaf@2026.12.15 check . --changed-lines "origin/$BASE_REF" --sarif dsaf.sarif
+        run: npx -y @cyberskill/dsaf@2026.12.16 check . --changed-lines "origin/$BASE_REF" --sarif dsaf.sarif
 ```
 
 The composite Action takes the same option as its `changed-lines` input. It passes the value to `dsaf audit` through an environment variable, and the checkout still needs the full history:
@@ -220,7 +220,7 @@ The composite Action takes the same option as its `changed-lines` input. It pass
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: cyberskill-official/dsaf@v2026.12.15
+      - uses: cyberskill-official/dsaf@v2026.12.16
         with:
           target: .
           changed-lines: origin/${{ github.base_ref }}
@@ -247,7 +247,7 @@ To enforce a policy that the pull request cannot change, read it from outside th
           BASE_REF: ${{ github.base_ref }}
         run: |
           git show "origin/$BASE_REF:dsaf.config.json" > "$RUNNER_TEMP/dsaf.config.json"
-          npx -y @cyberskill/dsaf@2026.12.15 check . --changed-lines "origin/$BASE_REF" --config "$RUNNER_TEMP/dsaf.config.json"
+          npx -y @cyberskill/dsaf@2026.12.16 check . --changed-lines "origin/$BASE_REF" --config "$RUNNER_TEMP/dsaf.config.json"
 ```
 
 A few limits apply:

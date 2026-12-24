@@ -9,11 +9,13 @@
  *   "ruleSet": "2026.12",                   // pin the gate to the rules of a version
  *   "rules": { "dsaf/hardcoded-color": "error", "dsaf/craft-tiny-text": "off" },   // off | warn | error
  *   "ignores": ["legacy/**", "**\/*.generated.css"],
+ *   "defaultIgnores": true,                 // false: only node_modules and dot-directories are left out by default
  *   "failOnUnanalysed": true,
  *   "vendored": ["src/lib/registry/styles/**"],  // vendored or generated paths: their findings are reported at Finish
  *   "gateVendored": false,                  // true: vendored and generated files gate like authored code
  *   "trustVendoredMarkers": false,          // true: a marker a file carries (DO NOT EDIT, @generated) lowers its Floor findings too
  *   "lowerStoryFloor": false,               // true: Floor findings in story and example files are reported at Reflex too
+ *   "externalVarPrefixes": ["--acme-"],     // CSS custom properties that a stylesheet outside the project defines
  *   "maxFileSize": 2000000,
  *   "locked": ["profile", "dsaf/a11y-image-alt"],  // a config that extends this one may not change these
  *   "customRules": [ { "id": "custom/no-margin-left", "message": "...", "level": "warn",
@@ -31,14 +33,21 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { emitErrorJsonAndExit, isDirectCliEntry } from "./command-manifest.mjs";
-import { decodeSourceBytes, trySymlink } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, trySymlink, slashPath } from "./lib/fs-safe.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { mergeCustomRules, validateCustomRules } from "./custom-rules.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const CONFIG_VERSION = DSAF_VERSION;
 export const CONFIG_FILE = "dsaf.config.json";
-const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked", "customRules", "vendored", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor"];
+/** `externalVarPrefixes`: whole name segments (`--acme-`), so that `--b` cannot hide every `--brand-*` token. */
+export const isExternalVarPrefixList = (v) => Array.isArray(v) && v.every((x) => typeof x === "string" && /^--\w[\w-]*[-_]$/.test(x));
+export const EXTERNAL_VAR_PREFIXES_EXPECTED = 'must be an array of custom property prefixes such as "--acme-" (starting with "--" and ending with "-" or "_")';
+const KEYS = ["$schema", "extends", "profile", "ruleSet", "rules", "ignores", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "locked", "customRules", "vendored", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "defaultIgnores", "externalVarPrefixes"];
+// Keys with one value per config: the nearest config that sets one wins.
+const SCALAR_KEYS = ["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "defaultIgnores", "externalVarPrefixes"];
+// Keys that "locked" pins to their exact value ("profile", rule ids and custom rules have their own checks).
+const LOCKABLE_KEYS = [...SCALAR_KEYS.filter((k) => k !== "profile"), "ignores", "vendored"];
 const PROFILES = ["wcag22-aa", "wcag21-aa", "design-system", "strict"];
 const LEVELS = ["off", "warn", "error"];
 
@@ -72,7 +81,7 @@ function canonClosestRealpath(targetPath) {
     cur = parent;
   }
   try {
-    return join(realpathSync(cur), ...tail);
+    return join(realpathSync.native(cur), ...tail);
   } catch {
     return resolve(targetPath);
   }
@@ -96,7 +105,7 @@ export function findConfig(startDir) {
   const { chain, repoRoot } = resolveRepoChain(startDir);
   let repoReal;
   try {
-    repoReal = realpathSync(repoRoot);
+    repoReal = realpathSync.native(repoRoot);
   } catch {
     repoReal = resolve(repoRoot);
   }
@@ -161,6 +170,8 @@ function readOne(file) {
   if (json.gateVendored !== undefined && typeof json.gateVendored !== "boolean") fail(file, `"gateVendored" must be true or false`);
   if (json.trustVendoredMarkers !== undefined && typeof json.trustVendoredMarkers !== "boolean") fail(file, `"trustVendoredMarkers" must be true or false`);
   if (json.lowerStoryFloor !== undefined && typeof json.lowerStoryFloor !== "boolean") fail(file, `"lowerStoryFloor" must be true or false`);
+  if (json.externalVarPrefixes !== undefined && !isExternalVarPrefixList(json.externalVarPrefixes)) fail(file, `"externalVarPrefixes" ${EXTERNAL_VAR_PREFIXES_EXPECTED}`);
+  if (json.defaultIgnores !== undefined && typeof json.defaultIgnores !== "boolean") fail(file, `"defaultIgnores" must be true or false`);
   if (json.maxFileSize !== undefined && !(Number.isInteger(json.maxFileSize) && json.maxFileSize >= 0)) fail(file, `"maxFileSize" must be a whole number of bytes`);
   if (json.customRules !== undefined) json.customRules = validateCustomRules(json.customRules, (msg) => fail(file, msg));
   return json;
@@ -208,7 +219,7 @@ function assertLocks(cand, base, file) {
   for (const name of base.locked) {
     const by = Object.prototype.hasOwnProperty.call(base.lockedBy || {}, name) ? base.lockedBy[name] : "config";
     if (PROFILES.includes(cand.profile) && name === "profile" && cand.profile !== base.profile) fail(file, `"profile" is locked by ${by}`);
-    for (const k of ["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "vendored"]) {
+    for (const k of LOCKABLE_KEYS) {
       if (name === k && cand[k] !== undefined && JSON.stringify(cand[k]) !== JSON.stringify(base[k])) fail(file, `"${k}" is locked by ${by}`);
     }
     const baseCustom = Array.isArray(base.customRules) ? base.customRules : [];
@@ -267,7 +278,7 @@ export function assertConfigRespectsLocks(candidateCfg, lockedBaseCfg, label = "
       }
       continue;
     }
-    if (["ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "ignores", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor", "vendored"].includes(name)) {
+    if (LOCKABLE_KEYS.includes(name)) {
       const valOf = (obj) => (name === "ignores" || name === "vendored" ? (Array.isArray(obj?.[name]) ? obj[name] : []) : obj?.[name]);
       if (JSON.stringify(valOf(candidateCfg)) !== JSON.stringify(valOf(lockedBaseCfg))) {
         fail(label, `"${name}" is locked by ${by}`);
@@ -290,7 +301,7 @@ function siblingView(a, b) {
   const extra = (a.ignores || []).filter((g) => !(b.ignores || []).includes(g));
   const extraVendored = (a.vendored || []).filter((g) => !(b.vendored || []).includes(g));
   return {
-    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor"].filter((k) => a[k] !== undefined).map((k) => [k, a[k]])),
+    ...Object.fromEntries(SCALAR_KEYS.filter((k) => a[k] !== undefined).map((k) => [k, a[k]])),
     rules: a.rules,
     ignores: extra.length > 0 ? extra : undefined,
     vendored: extraVendored.length > 0 ? extraVendored : undefined,
@@ -405,7 +416,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
     // earlier parent set does not survive under a later parent's lock unless that parent sets the name itself.
     assertLocks(siblingView(parent, merged), merged, file);
     const survives = siblingView(merged, parent);
-    for (const k of ["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor"]) if (parent[k] !== undefined) delete survives[k];
+    for (const k of SCALAR_KEYS) if (parent[k] !== undefined) delete survives[k];
     survives.rules = Object.fromEntries(Object.entries(merged.rules).filter(([id]) => !Object.prototype.hasOwnProperty.call(parent.rules, id)));
     assertLocks(survives, parent, file);
     // Custom rules merge by id; a later parent may not redefine one an earlier parent locked.
@@ -439,7 +450,7 @@ function loadChain(file, seen = [], boundaryReal = null, ctx = { memo: new Map()
   const allVendored = appendUniqueGlobs(merged.vendored, merged.vendoredDirs, ownVendored, ownVendored.map(() => ownDir));
   const out = {
     ...merged,
-    ...Object.fromEntries(["profile", "ruleSet", "failOnUnanalysed", "maxFileSize", "allowFloorWaivers", "gateVendored", "trustVendoredMarkers", "lowerStoryFloor"].filter((k) => own[k] !== undefined).map((k) => [k, own[k]])),
+    ...Object.fromEntries(SCALAR_KEYS.filter((k) => own[k] !== undefined).map((k) => [k, own[k]])),
     rules: { ...merged.rules, ...(own.rules || {}) },
     customRules: allCustom,
     customRuleDirs: customRuleDirsOf(allCustom, [merged.customRules, merged.customRuleDirs], [ownCustom, ownCustom.map(() => ownDir)]),
@@ -473,7 +484,7 @@ export function loadConfig(startDir, opts = {}) {
   if (!hasExplicit || containInRepo) {
     const { repoRoot } = resolveRepoChain(startDir);
     try {
-      boundaryReal = realpathSync(repoRoot);
+      boundaryReal = realpathSync.native(repoRoot);
     } catch {
       boundaryReal = resolve(repoRoot);
     }
@@ -512,6 +523,8 @@ export function loadConfig(startDir, opts = {}) {
     ...(c.gateVendored !== undefined ? { gateVendored: c.gateVendored } : {}),
     ...(c.trustVendoredMarkers !== undefined ? { trustVendoredMarkers: c.trustVendoredMarkers } : {}),
     ...(c.lowerStoryFloor !== undefined ? { lowerStoryFloor: c.lowerStoryFloor } : {}),
+    ...(c.externalVarPrefixes?.length > 0 ? { externalVarPrefixes: [...c.externalVarPrefixes] } : {}),
+    ...(c.defaultIgnores !== undefined ? { defaultIgnores: c.defaultIgnores } : {}),
     locked: [...c.locked].sort(),
     // Present only when some config declares custom rules, so the hash of every other config is unchanged.
     ...(c.customRules.length > 0 ? { customRules: withBases(c.customRules, c.customRuleDirs) } : {}),
@@ -520,6 +533,18 @@ export function loadConfig(startDir, opts = {}) {
   const loaded = { path: file, sources: c.sources, hash, ...effective };
   Object.defineProperty(loaded, "lockSources", { value: c.lockSources, enumerable: false, configurable: true, writable: true });
   return loaded;
+}
+
+/** The names that `locked` takes besides rule ids. */
+export const LOCK_KEYS = ["profile", "customRules", ...LOCKABLE_KEYS];
+
+/** The files of a loaded config whose own `locked` or `rules` holds `name`. */
+export function configFilesNaming(config, key, name) {
+  const files =
+    key === "locked"
+      ? lockSourcesOf(config)?.[name] || []
+      : (config.sources || []).filter((file) => Object.prototype.hasOwnProperty.call(readOne(file).rules || {}, name));
+  return files.length > 0 ? files : [config.path || INLINE_LOCK_SOURCE];
 }
 
 /** Load effective config from `configPath` (enforcing locks against any workspace config) or auto-discover. */
@@ -718,6 +743,8 @@ export function effectiveConfigHash(config) {
     ...(c.gateVendored !== undefined ? { gateVendored: c.gateVendored } : {}),
     ...(c.trustVendoredMarkers !== undefined ? { trustVendoredMarkers: c.trustVendoredMarkers } : {}),
     ...(c.lowerStoryFloor !== undefined ? { lowerStoryFloor: c.lowerStoryFloor } : {}),
+    ...(c.externalVarPrefixes?.length > 0 ? { externalVarPrefixes: [...c.externalVarPrefixes] } : {}),
+    ...(c.defaultIgnores !== undefined ? { defaultIgnores: c.defaultIgnores } : {}),
     locked: [...(c.locked || [])].sort(),
     ...(Array.isArray(c.customRules) && c.customRules.length > 0 ? { customRules: [...c.customRules] } : {}),
   };
@@ -751,7 +778,7 @@ export function ignoreMatcher(config) {
     base: bases && bases[i] !== "" && isAncestorBase(bases[i]) ? resolve(leafDir, bases[i]) : null,
   }));
   return (relPath) => {
-    const p = String(relPath).replace(/\\/g, "/");
+    const p = slashPath(String(relPath));
     return matchers.some(({ fn, base }) => {
       if (!base) return fn(p);
       const r = relative(base, resolve(leafDir, p)).split(sep).join("/");
@@ -799,7 +826,7 @@ export const DSAF_DOCUMENT_REQUIRED_KEYS = Object.freeze({
   "dsaf-figma-diff/1": ["generated","triangulationStatus","summary","matchedTokens","valueDrift","designOnlyTokens","codeOnlyTokens","codeConnect","shippedSummary"],
   "dsaf-adoption/1": ["version","target","scope","mode","passed","filesScanned","componentAdoptionPct","dsInstances","rawHtmlInstances","totalOpportunities","components","rawHtmlBreakdown","propCensus","propsSpreadCount","inlineStyleOverrides","classNameColorSpacingOverrides","deprecatedPropHits","storyCoverage","storyCoveragePct","exportedComponentsCount","coveredComponentsCount","missingStories","protectedFilesSkipped","engineeringDiscipline","rulesConfig","summary","findings","waivedFindings"],
   "dsaf-design-md/1": ["version","file","designMdFormat","hasFrontmatter","hasInterleavedYaml","hasNumberedSections","metadata","tokens","aliases","agentPromptGuideColors","contrast","externalRefs","orphanTokens","ignoredTokenLikes","sectionOrderViolations","completeness","findings","summary","passed"],
-  "dsaf-hook/1": ["target","tier","passed","profile","coverageStatus","files","counts","waivers","active","findings","waived","unusedIgnores"],
+  "dsaf-hook/1": ["target","tier","passed","profile","coverageStatus","files","counts","waivers","findings","waived","unusedIgnores"],
   "dsaf-metrics/1": ["toolVersion","generated","profile","passed","verdict","files","findings"],
   "dsaf-wcag-summary/1": ["toolVersion","standard","disclaimer","evidence","totals","criteria"],
   "dsaf-craft-slop/1": ["version","passed","grayOnColor","concentricRadius","controlRhythm","typographyCraft","aiSlop","multiPageConsistency","brandDrift","findings"],
@@ -939,13 +966,76 @@ export function classifyDsafGeneratedFile(absPath, { outDirs = [] } = {}) {
   return null;
 }
 
+const jsonOf = (text) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+const isEveryLine = (text, test) => {
+  const lines = text.split(/\r?\n/).filter((line) => line.trim());
+  return lines.length > 0 && lines.every(test);
+};
+const hasStrings = (o, keys) => Boolean(o) && keys.every((k) => typeof o[k] === "string");
+/**
+ * What DSAF writes, each as a test of the whole text. The start of a file is easy to imitate, so every test asks for
+ * something that a stylesheet, a script or a page of the project cannot have. A new output format needs a line here:
+ * tests/api/run.mjs writes each one into a project and fails without it.
+ */
+const DSAF_OUTPUT_FORMATS = [
+  // Files: the HTML report, the JSON documents, SARIF, JUnit, GitLab code quality, findings as NDJSON.
+  isDsafReportHtmlShape,
+  (text) => GENERATED_JSON_RE.test(text) && jsonOf(text) !== null,
+  (text) => /^\{\s*"version":/.test(text) && ["dryRun", "beforeFloor", "patchesPlanned", "manualSkipped", "files"].every((key) => key in (jsonOf(text) ?? {})), // `dsaf fix --json`
+  (text) => /^\s*\{\s*"\$schema":\s*"[^"]*\/sarif-\d/.test(text) && Array.isArray(jsonOf(text)?.runs),
+  (text) => /^(?:<\?xml[^>]*\?>\s*)?<testsuites name="DSAF"[^>]*>/.test(text) && /<\/testsuites>\s*$/.test(text),
+  (text) => {
+    const list = text.startsWith("[") ? jsonOf(text) : null;
+    return Array.isArray(list) && list.length > 0 && list.every((e) => hasStrings(e, ["description", "check_name", "fingerprint", "severity"]) && typeof e.location?.path === "string");
+  },
+  (text) => text.startsWith("{") && isEveryLine(text, (line) => hasStrings(jsonOf(line), ["file", "ruleId", "tier", "message"])),
+  // Text on stdout: dense, GitHub annotations, the summaries.
+  (text) => /^DSAF v[\d.]+\|dsaf-[a-z-]+\/\d+\|/.test(text) && isEveryLine(text, (line) => line.includes("|")),
+  (text) => isEveryLine(text, (line) => /^::(?:error|warning|notice)[ :]/.test(line)),
+  (text) => /^(?:DSAF Check \([A-Z]+\) |DSAF_[A-Z_]+(?: v[\d.]+|:) ?|DSAF INSPECT [^\n]*(?:hints=\d|: NOT FOUND)|FILE [^\n]*: (?:PASS|FAIL)[^\n]*\(pageErrors=\d|DSAF Doctor v[\d.]+ |DSAF Command Manifest \(v[\d.]+\)|Target: .*\nFiles scanned: tokenJson=\d)/.test(text),
+  (text) => /^# DSAF [A-Z][^\n]*(?:\(`?v\d+\.\d+\.\d+|Triangulation Report|Persona Matrix — |Baseline Diff$|Regression Diff$)/m.test(text.split("\n", 1)[0]),
+  // Beside the project: the generated checker and workflow, the text for agents, a clone of the preview shell.
+  (text) => /^[^\n]*\n?[^\n]*\n?[^\n]*Generated by DSAF v[\d.]+/.test(text) && text.includes("Design Discipline Gate"),
+  (text) => /^# [^\n]* — Full Design System & Agent Reference \(llms-full\.txt\)\n/.test(text),
+  (text) => /^\s*(?:<!doctype html>\s*)?<html\b[^>]*\sdata-uxs-(?:theme|viewport|state|ambition)=/i.test(text),
+];
+
+/**
+ * True for a file that DSAF wrote about the project or beside it, by its content, and for the copy that `dsaf fix` keeps.
+ * Such a file says nothing about what the project does, so a question like "is this token set anywhere else" leaves it out.
+ * Exported tokens and a DESIGN.md are part of the project. What the scan leaves out needs the evidence of
+ * classifyDsafGeneratedFile.
+ */
+export function isDsafOutput(name, text) {
+  if (/\.dsaf\.bak$/i.test(name)) return true;
+  // `npm run` writes the command above the output.
+  const body = String(text || "").replace(/^﻿/, "").replace(/^(?:[ \t]*\r?\n|> [^\n]*\n)+/, "");
+  return DSAF_OUTPUT_FORMATS.some((test) => test(body));
+}
+
 /** True when the file at `absPath` is DSAF output by the evidence rules of classifyDsafGeneratedFile. */
 export function isDsafGeneratedFile(absPath, options = {}) {
   return classifyDsafGeneratedFile(absPath, options) !== null;
 }
 
+/** What a config takes out of the gate, for `config` in the reports; {} when it takes nothing out. */
+export function policyEffect(cfg, removed) {
+  const rulesOff = Object.keys(cfg.rules || {}).filter((id) => cfg.rules[id] === "off").sort();
+  return {
+    ...(rulesOff.length > 0 ? { rulesOff, ...(removed === undefined ? {} : { offFindingsCount: removed }) } : {}),
+    ...(cfg.ignores?.length > 0 ? { ignoreGlobs: cfg.ignores.length } : {}),
+    ...(cfg.customRules?.length > 0 ? { customRules: cfg.customRules.map((r) => r.id) } : {}),
+  };
+}
+
 /** Apply `rules` levels: off removes the finding, warn makes it Reflex, error makes it Floor. Runs after the profile. */
-export function applyConfigRules(findings, config) {
+export function applyConfigRules(findings, config, onOff = null) {
   if (!config || !config.rules || Object.keys(config.rules).length === 0) return findings;
   const lockedList = Array.isArray(config.locked) ? config.locked : [];
   const floorRejectedLocked = lockedList.includes("allowFloorWaivers") || lockedList.includes("dsaf/floor-waiver-rejected");
@@ -961,7 +1051,10 @@ export function applyConfigRules(findings, config) {
         continue;
       }
     }
-    if (lvl === "off") continue;
+    if (lvl === "off") {
+      onOff?.(f);
+      continue;
+    }
     // A finding lowered for its story or example file (ci-report.mjs applyFileKindDemotion) had its config level applied
     // before it was lowered: applying it again would undo the lowering.
     if (f?.fileKind) out.push(f);
@@ -1038,6 +1131,18 @@ function runSelfTest() {
     assert.throws(() => loadConfig(join(root, "repo")), /"trustVendoredMarkers" is locked/);
     w("repo/org/dsaf.config.json", { trustVendoredMarkers: false, locked: ["trustVendoredMarkers"] });
     assert.throws(() => assertConfigRespectsLocks({ trustVendoredMarkers: true }, loadConfig(join(root, "repo", "org")), "explicit.json"), /"trustVendoredMarkers" is locked/);
+    // externalVarPrefixes (R14-tokens-3): validated, inherited, replaced by a child and lock-able like the scalar keys.
+    for (const bad of ["--acme-", ["acme-"], ["--acme"], ["--"], [""], [1]]) {
+      w("repo/dsaf.config.json", { externalVarPrefixes: bad });
+      assert.throws(() => loadConfig(join(root, "repo")), /"externalVarPrefixes" must be an array of custom property prefixes/, JSON.stringify(bad));
+    }
+    w("repo/org/dsaf.config.json", { externalVarPrefixes: ["--acme-"], locked: ["externalVarPrefixes"] });
+    w("repo/dsaf.config.json", { extends: "./org" });
+    assert.deepEqual(loadConfig(join(root, "repo")).externalVarPrefixes, ["--acme-"]);
+    assert.notEqual(effectiveConfigHash({ externalVarPrefixes: ["--acme-"] }), effectiveConfigHash({}));
+    assert.equal(effectiveConfigHash({ externalVarPrefixes: [] }), effectiveConfigHash({}));
+    w("repo/dsaf.config.json", { extends: "./org", externalVarPrefixes: ["--acme-", "--more-"] });
+    assert.throws(() => loadConfig(join(root, "repo")), /"externalVarPrefixes" is locked/);
     w("repo/org/dsaf.config.json", { gateVendored: true, locked: ["gateVendored"] });
     w("repo/dsaf.config.json", { extends: "./org", gateVendored: false });
     assert.throws(() => loadConfig(join(root, "repo")), /"gateVendored" is locked/);
@@ -1382,6 +1487,14 @@ function runSelfTest() {
       assert.equal(bomCfg.trustVendoredMarkers, true, "S4-14: BOM parent config trustVendoredMarkers preserved");
       assert.equal(bomCfg.lowerStoryFloor, true, "S4-14: BOM child config lowerStoryFloor preserved");
       assert.deepEqual(bomCfg.locked, ["lowerStoryFloor", "profile", "trustVendoredMarkers"], "S4-14: BOM locked keys merged");
+      // R14-gate-6: defaultIgnores is validated, inherited and lockable; a config without it keeps its hash.
+      const diDir = join(bomRoot, "r14-default-ignores");
+      const diWrite = (name, json) => (mkdirSync(join(diDir, name), { recursive: true }), writeFileSync(join(diDir, name, "dsaf.config.json"), JSON.stringify(json)), join(diDir, name));
+      diWrite("org", { defaultIgnores: true, locked: ["defaultIgnores"] });
+      assert.equal(loadConfig(diWrite("child", { extends: "../org" })).defaultIgnores, true);
+      assert.throws(() => loadConfig(diWrite("weaker", { extends: "../org", defaultIgnores: false })), /defaultIgnores/);
+      assert.throws(() => loadConfig(diWrite("bad", { defaultIgnores: "no" })), /"defaultIgnores" must be true or false/);
+      assert.notEqual(loadConfig(diWrite("on", { defaultIgnores: false })).hash, loadConfig(diWrite("off", {})).hash);
       const bomSources = lockSourcesOf(bomCfg);
       assert.ok(bomSources?.profile?.some((p) => p.endsWith("s4-bom-parent/dsaf.config.json") || p.endsWith("s4-bom-parent\\dsaf.config.json")));
       const bomEff = loadEffectiveConfig(bomRoot);
@@ -1627,6 +1740,8 @@ if (isDirectCliEntry(import.meta.url)) {
   try {
     const cfg = loadConfig(positionals[0] || ".");
     console.log(JSON.stringify(cfg, null, 2));
+    // The rule catalog is loaded only when there is a name to look up.
+    if (cfg && (cfg.locked.length > 0 || Object.keys(cfg.rules).length > 0)) import("./ci-report.mjs").then((m) => m.noticeUnknownConfigIds(cfg));
   } catch (err) {
     emitErrorJsonAndExit(2, safeErr(err), argv);
   }
