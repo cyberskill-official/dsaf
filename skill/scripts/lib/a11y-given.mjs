@@ -150,7 +150,7 @@ function loadsItself(nd) {
 const PATH = /([$@]{0,2}[A-Za-z_]\w*)(?:(?:\??\.|->|::)\$?\w+|\[[^\][]*\])*/.source;
 const SIGN = /\s*(?:(?:\|\||&&|\?\?|\*\*|<<|>>|[-+*/%.&|^])?=(?![=>~])|\+\+|--)/.source;
 const CODE_ASSIGN_RE = new RegExp(
-  `(?<![\\w$@.>:])${PATH}${SIGN}|(?:\\+\\+|--)${PATH}|((?:[$@\\w]+\\s*,\\s*)+[$@\\w]+)\\s*=(?![=>~])|(?:\\blist\\s*|(?<![\\w)\\]]))[[({]((?:[^\\][(){}=;]|=>)*)[\\])}]\\s*=(?![=>~])|\\bunset\\s*\\(([^()]*)\\)`,
+  `(?<![\\w$@.>:])${PATH}${SIGN}|(?:\\+\\+|--)${PATH}|(?<![$@\\w]|,\\s{0,9})((?:[$@\\w]+\\s*,\\s*)+[$@\\w]+)\\s*=(?![=>~])|(?:\\blist\\s*|(?<![\\w)\\]]))[[({]((?:[^\\][(){}=;]|=>)*)[\\])}]\\s*=(?![=>~])|\\bunset\\s*\\(([^()]*)\\)`,
   "g"
 );
 export const ASSIGNED = [
@@ -160,7 +160,7 @@ export const ASSIGNED = [
   { where: "Razor", forms: ["@{ NAME = 1; }"], isCode: true, find: /@\{((?:[^{}]|\{[^{}]*\})*)\}/g },
   { where: "Razor, in `@if (b) { … }`", forms: ["NAME = 1;", "NAME++;"], isText: true, find: new RegExp(`(?<=^|[{};]|</\\w+>|/>)[ \\t]*(?:(?:[\\w<>?[\\].,]+[ \\t]+)?${PATH}${SIGN}[^<>{};]{0,400}|(?:\\+\\+|--)${PATH}\\s*);`, "gm") },
   { where: "Jinja, Nunjucks, Twig", forms: ["{% set NAME = 1 %}", "{% set NAME %}"], find: /\{%[-~]?\s*set\s+([\w.,\s]+)/g },
-  { where: "Liquid", forms: ["{% assign NAME = 1 %}", "{% capture NAME %}", "{% increment NAME %}", "{% decrement NAME %}"], find: /(?:\{%-?|\n)\s*(?:liquid\s+)?(?:assign|capture|increment|decrement)\s+["']?([\w.-]+)/g },
+  { where: "Liquid", forms: ["{% assign NAME = 1 %}", "{% capture NAME %}", "{% increment NAME %}", "{% decrement NAME %}"], find: /(?:\{%-?\s*|\n[^\S\n]*)(?:liquid\s+)?(?:assign|capture|increment|decrement)\s+["']?([\w.-]+)/g },
   { where: "Django", forms: ['{% url "a" as NAME %}'], find: /\{%\s*(?!with\b|include\b|for\b)\w+(?:\s(?:(?!%\}|\{%)[\s\S])*?)?\sas(?:var)?\s+(\w+)(?:\s+silent)?\s*%\}/g },
   { where: "Go, Hugo", forms: ["{{ $NAME = 1 }}", "{{ $NAME := 1 }}"], find: /\{\{-?\s*(\$\w+)\s*:?=/g },
   { where: "Smarty", forms: ["{$NAME = 1}", "{assign var=NAME value=1}", '{include file="a" assign=NAME}'], find: /(?<!\{)\{(?:(\$\w+)[\w.[\]>$-]*\s*(?:[-+*/.]?=(?!=)|\+\+|--)|(?:assign|append)\s+(?:[^{}\n]*\bvar\s*=\s*)?["']?(\w+)|\w+\b[^{}\n]*\sassign\s*=\s*["']?(\w+))/g },

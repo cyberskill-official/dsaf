@@ -15799,6 +15799,11 @@ export function runSelfTest({
         const source = `<style>${".a { color: {% if a %}var(--a){% else %}var(--b){% endif %} }\n".repeat(n)}</style><p style="${"{% if a %}{% endif %}".repeat(n)}">x</p>`;
         return () => scan(source);
       }, 250, 2000);
+      // The scan of the assignments between two conditions sees a style block as blank lines.
+      assertGrowth("assignments in blank lines and long lists", (n) => {
+        const source = `{% if a %}<p id="x">1</p>{% endif %}${"\n".repeat(n)}<?php f(${"$a, ".repeat(n / 8)}$b); ?>{% if not a %}<p id="x">2</p>{% endif %}`;
+        return () => scan(source);
+      }, 4000, 32000);
     }
   });
   section("r14-checker-34", () => {
