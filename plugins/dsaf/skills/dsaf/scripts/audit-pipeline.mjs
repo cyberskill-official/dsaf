@@ -14,7 +14,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { scanAdoption } from "./audit-adoption.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
@@ -23,26 +23,27 @@ import { auditDesignMd, readDesignMdBounded, resolveDesignMdTarget } from "./aud
 import { compareDefinedToShipped, compareVertices, renderMarkdown as renderFigmaMarkdown } from "./audit-figma-diff.mjs";
 import { checkTarget, decodeSourceBytes, discoverExternalDsCss, formatUnknownValues, startCheckTarget } from "./dsaf-hook.mjs";
 import { parseJobs, wantsWorkers } from "./worker-pool.mjs";
-import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
-import { agentConfigDirIn, applyCentralWaivers, collectWaiverCustomRules, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
+import { applyConfigRules, classifyDsafGeneratedFile, ignoreMatcher, loadEffectiveConfig, policyEffect } from "./config.mjs";
+import { baselineRestText, noticeUnknownConfigIds, agentConfigDirIn, applyCentralWaivers, assertEnvPolicy, assertFlagsRespectLocks, resolveUnanalysedMode, unanalysedWayOut, verdictLabel, formatExcluded, gateNotices, formatGithubNotices, cmpSkipped, portableConfigPath, collectWaiverCustomRules, loadWaivers, applyGateProfile, applyVendoredDemotion, applyFileKindDemotion, fileKindFilesSection, formatFileKindSummary, formatVendoredSummary, markVendoredInDiff, vendoredFilesSection, assertFailOn, assertGateProfile, errorExitCode, EXIT_CODES_HELP, parseRuleSet, parseSarifMaxResults, parseTargetTimeout, portableTargetPath, DEFAULT_GATE_PROFILE, assertWritableOutputDir, assertWritableOutputFile, writeValidatedOutputFile, CI_REPORT_VERSION, computeCiVerdict, escMdCell, escMdInline, escMdProseCell, exitAfterStdoutFlush, formatDenseOutput, formatGithubAnnotations, formatMdCodeSpan, formatSarif, findGitRoot, isDirectCliEntry } from "./ci-report.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { RULE_DOCS_URL, RULE_METADATA } from "./rule-metadata.mjs";
-import { MODULE_RULES } from "./rule-registry.mjs";
+import { personaGroupsByRuleName } from "./rule-registry.mjs";
 import { activeCustomRules, syncCustomRules } from "./custom-rules.mjs";
 import { RULE_PERSONA_GROUPS } from "./rule-api.mjs";
+import { defaultExclusions } from "./lib/default-exclusions.mjs";
 import { renderReportFile } from "./report-formats.mjs";
 import { expandRouteTargets, splitMaskSelectors } from "./audit-runtime.mjs";
 import { classifyVisualDiff, runGitDiff } from "./classify-visual-diff.mjs";
-import { classifyFindingsByChangedLines, gitChangedLines, summarizeChangedLines } from "./changed-lines.mjs";
+import { classifyFindingsByChangedLines, confirmPreExisting, gitChangedLines, policyChangeFindings, summarizeChangedLines } from "./changed-lines.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { renderHtmlReport } from "./generate-html-report.mjs";
-import { diffFindingsAgainstBaseline, diffScorecards, isFindingBaselineDoc } from "./audit-diff.mjs";
+import { diffFindingsAgainstBaseline, diffScorecards, isFindingBaselineDoc, needsWholeRun, withoutOverruled } from "./audit-diff.mjs";
 import { auditBilingualParity, auditComponentParity, checkLlmsTxt } from "./ds-manifest.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { integrityFindings } from "./doctor.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
-import { deterministicNowIso, writeFileAtomicSafe } from "./lib/fs-safe.mjs";
+import { deterministicNowIso, writeFileAtomicSafe, slashPath } from "./lib/fs-safe.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const PIPELINE_VERSION = DSAF_VERSION;
@@ -93,10 +94,10 @@ export function resolveScopedDir(target, rawScope) {
   if (!relScope) {
     return { normScope: "", scopedDir: target };
   }
-  const canonicalRel = relative(realTarget, realScoped).replace(/\\/g, "/");
+  const canonicalRel = slashPath(relative(realTarget, realScoped));
   const safeRel =
     canonicalRel === ".." || canonicalRel.startsWith("../") || isAbsolute(canonicalRel)
-      ? relScope.replace(/\\/g, "/")
+      ? slashPath(relScope)
       : canonicalRel;
   if (!safeRel) {
     return { normScope: "", scopedDir: target };
@@ -107,6 +108,8 @@ export function resolveScopedDir(target, rawScope) {
 // `isRunOutput(absPath)` names this run's own output files; they and every file config.mjs classifyDsafGeneratedFile shows
 // to be DSAF output (`outDirs` are this run's output directories) are left out of discovery and listed, by path relative
 // to the root, in `__generated`. Those of them not under this run's output (`__generatedUnanalysed`) count as not analysed.
+// `__links`: symbolic links to a directory, out of the root or to nothing (`real` null); collectUiFiles (dsaf-hook.mjs)
+// decides which of them are missing coverage.
 function walkWorkspace(absRoot, { isRunOutput = () => false, outDirs = [] } = {}) {
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   const normCmp = (p) => (ciFs ? p.toLowerCase() : p);
@@ -131,6 +134,7 @@ function walkWorkspace(absRoot, { isRunOutput = () => false, outDirs = [] } = {}
   const failed = [];
   const generated = [];
   const generatedUnanalysed = [];
+  const links = [];
 
   while (queue.length > 0 || symQueue.length > 0) {
     let dir;
@@ -164,15 +168,16 @@ function walkWorkspace(absRoot, { isRunOutput = () => false, outDirs = [] } = {}
       const rel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
       if (isSym) {
         resolvedReal = safeReal(full);
-        if (!isWithinRoot(resolvedReal)) continue;
         try {
           const st = statSync(full);
           isDir = st.isDirectory();
           isFile = st.isFile();
         } catch {
-          failed.push({ path: rel, reason: "symlink-stat-failed" });
-          continue;
+          resolvedReal = null;
         }
+        const inside = isWithinRoot(resolvedReal);
+        if (isDir || !inside) links.push({ full, real: resolvedReal, isDir });
+        if (!inside) continue;
       }
       if (isDir) {
         const subReal = resolvedReal || join(dirReal, entry.name);
@@ -207,6 +212,7 @@ function walkWorkspace(absRoot, { isRunOutput = () => false, outDirs = [] } = {}
   }
   const combined = files.concat(symFiles);
   Object.defineProperty(combined, "__failed", { value: failed, enumerable: false });
+  Object.defineProperty(combined, "__links", { value: links, enumerable: false });
   Object.defineProperty(combined, "__generated", { value: generated, enumerable: false });
   Object.defineProperty(combined, "__generatedUnanalysed", { value: generatedUnanalysed, enumerable: false });
   return combined;
@@ -297,11 +303,18 @@ function createBoundedReadTextCache({ maxFileBytes = 2_000_000, maxTotalBytes = 
   return { readText, clear };
 }
 
+const SUB_SCRIPT_TIMEOUT_MS = 30 * 60 * 1000;
+
 function runSubScript(scriptName, args) {
-  return spawnSync(process.execPath, [join(SCRIPT_DIR, scriptName), ...args], {
+  const raw = String(process.env.DSAF_RUNTIME_TIMEOUT_MS ?? "").trim(); // validated by assertEnvPolicy; 0 turns it off
+  const timeout = raw === "" ? SUB_SCRIPT_TIMEOUT_MS : Math.min(Math.ceil(Number(raw)), Number.MAX_SAFE_INTEGER); // spawnSync takes whole numbers only
+  const res = spawnSync(process.execPath, ["--import", `${pathToFileURL(join(SCRIPT_DIR, "lib/parent-watch.mjs")).href}?parent=${process.pid}`, join(SCRIPT_DIR, scriptName), ...args], {
     encoding: "utf8",
     maxBuffer: 50 * 1024 * 1024,
+    ...(timeout > 0 ? { timeout, killSignal: "SIGKILL" } : {}), // SIGKILL: a script that hangs may not run its SIGTERM handler
   });
+  if (res.error?.code === "ETIMEDOUT") res.error = new Error(`${scriptName} did not finish within ${timeout} ms (DSAF_RUNTIME_TIMEOUT_MS)`);
+  return res;
 }
 
 function loadOrGeneratePersonas(target, recon) {
@@ -372,44 +385,42 @@ function loadOrGeneratePersonas(target, recon) {
 }
 
 /**
- * Persona groups as [name, rule-id pattern, persona-text pattern], in the order the rule-id patterns are tried (names:
- * RULE_PERSONA_GROUPS in rule-api.mjs). A built-in module rule that sets `meta.personaGroup` takes that group instead.
+ * The persona text that each persona group matches (names: RULE_PERSONA_GROUPS in rule-api.mjs). A rule names its group in its
+ * record (`personaGroup` in legacy-rules.mjs, `meta.personaGroup` of a module rule).
  */
-export const PERSONA_GROUP_PATTERNS = [
-  ["runtime", /(runtime-check|runtime-disabled-hover|runtime-disabled-cursor|runtime-modal-stack|runtime-forced-colors|runtime-focus-obscured|runtime-label-in-name|runtime-pointer-cancellation|runtime-wai-aria-fail|runtime-broken-image|runtime-script-error|runtime-focus-pixel-fail|runtime-text-spacing-clip|runtime-zoom-200-clip|runtime-reflow-400-overflow|runtime-ios-input-zoom|runtime-invalid-disabled-distinction|runtime-zero-js-fail)/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|mobile|390|responsive|contrast|low-vision|dark|motion/],
-  ["tables", /(runtime-table-headers|a11y-table-headers)/, /screen reader|aria|conformance|table|dense|international|keyboard|focus|navigation|cognitive|motor/],
-  ["language", /a11y-html-has-lang/, /screen reader|aria|international|localization|rtl|diacritic|conformance|onboarding|cognitive/],
-  ["motion-media", /a11y-media-has-caption/, /motion|low-vision|screen reader|aria|conformance|caption|media|resilience|visitor|cognitive/],
-  ["zoom", null, /low-vision|mobile|390|responsive|zoom|screen reader|conformance/],
-  ["forms", /(a11y-label|a11y-select-name|a11y-autocomplete-valid)/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|form|autofill|label|mobile|390|cognitive|motor/],
-  ["a11y", /a11y-/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|cognitive|motor|low-vision|visitor/],
-  ["theme-runtime", /(runtime-dark-light-patch|runtime-theme-scope-leak)/, /contrast|dark|token|conformance|low-vision|theme/],
-  ["i18n-text", /runtime-diacritic-clip|bilingual-parity-gap/, /international|localization|rtl|diacritic|typography|conformance/],
-  ["regression", /regression-detected/, /maintainer|governance|conformance|consumer|visual|keyboard/],
-  ["brand", /(design-md-contrast-fail|design-md-broken-ref|design-md-invalid-color|brand-drift-fail)/, /contrast|low-vision|dark|token|conformance|theme|governance|maintainer|visual/],
-  ["craft", /(craft-|slop-ai-tell|multipage-inconsistency)/, /visual|token|conformance|consumer|contrast|low-vision|typography|governance|maintainer/],
-  ["design-md-contract", /(design-md-incomplete|design-md-section-order|design-md-orphan-token|design-md-token-like-ignored|design-md-missing-primary|design-md-duplicate-key|design-md-unquoted-hex|llms-txt-missing)/, /maintainer|governance|conformance|motion|rtl|focus|contrast/],
-  ["keyboard", /(outline-none|positive-tabindex|unnamed-control|floor-waiver-rejected|focus-outline-keyboard-only|no-hover-on-disabled|disabled-cursor|no-unguarded-ime-keydown)/, /keyboard|focus|screen reader|aria|navigation|onboarding|conformance/],
-  ["overflow", /no-100vw/, /mobile|390|responsive|table|overflow|hybrid/],
-  ["rtl", /no-physical-properties/, /international|localization|rtl|diacritic|conformance/],
-  ["color-token", /(hardcoded-color|dtcg-contrast|token-syntax-contrast|token-skeleton-contrast|token-cvd-indistinct|token-grade-contrast|dark)/, /contrast|dark|token|conformance|low-vision|theme/],
-  ["adoption", /(adoption-low|deprecated-prop-used|manifest-coverage-gap|rsc-barrel-use-client|registry-schema-invalid|optional-peer-leak|duplicate-animation-lib|bundle-gzip-budget)/, /adoption|consumer|conformance|drift|maintainer|governance|token/],
-  ["stories", /(story-coverage-gap|component-parity-gap)/, /docs|reference|storybook|maintainer|governance|conformance|adoption|baseline/],
-  ["governance", /(waiver-receipt-drift|new-drift-finding|ci-soft-skip|provenance-stale)/, /maintainer|governance|conformance|drift|consumer|compliance|baseline/],
-  ["token-drift", /(important|off-grid|off-scale-|dtcg-|tailwind-|semantic-orphan-var|waiver-reason-weak|waiver-malformed|waiver-expired|unused-ignore|css-proliferation|no-dark-variant|no-spectral|token-role|no-classname|no-component-color|no-useless-hover|shadow-part-drift)/, /token|conformance|drift|consumer|visual|maintainer|governance/],
-  ["motion", /(transition|layout-transition|autoplay|hidden-at-rest|motion)/, /motion|low-vision|keyboard|visitor|resilience/],
-];
-const PERSONA_TEXT_BY_GROUP = new Map(PERSONA_GROUP_PATTERNS.map(([name, , textRe]) => [name, textRe]));
-// Keyed by the rule name without its namespace, so `dsaf/<name>` and the same name from another engine route alike.
-const MODULE_PERSONA_GROUP = new Map(MODULE_RULES.filter((r) => r.meta.personaGroup).map((r) => [r.meta.id.slice(r.meta.id.indexOf("/") + 1), r.meta.personaGroup]));
+export const PERSONA_TEXT_BY_GROUP = new Map([
+  ["runtime", /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|mobile|390|responsive|contrast|low-vision|dark|motion/],
+  ["tables", /screen reader|aria|conformance|table|dense|international|keyboard|focus|navigation|cognitive|motor/],
+  ["language", /screen reader|aria|international|localization|rtl|diacritic|conformance|onboarding|cognitive/],
+  ["motion-media", /motion|low-vision|screen reader|aria|conformance|caption|media|resilience|visitor|cognitive/],
+  ["zoom", /low-vision|mobile|390|responsive|zoom|screen reader|conformance/],
+  ["forms", /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|form|autofill|label|mobile|390|cognitive|motor/],
+  ["a11y", /keyboard|focus|screen reader|aria|navigation|onboarding|conformance|cognitive|motor|low-vision|visitor/],
+  ["theme-runtime", /contrast|dark|token|conformance|low-vision|theme/],
+  ["i18n-text", /international|localization|rtl|diacritic|typography|conformance/],
+  ["regression", /maintainer|governance|conformance|consumer|visual|keyboard/],
+  ["brand", /contrast|low-vision|dark|token|conformance|theme|governance|maintainer|visual/],
+  ["craft", /visual|token|conformance|consumer|contrast|low-vision|typography|governance|maintainer/],
+  ["design-md-contract", /maintainer|governance|conformance|motion|rtl|focus|contrast/],
+  ["keyboard", /keyboard|focus|screen reader|aria|navigation|onboarding|conformance/],
+  ["overflow", /mobile|390|responsive|table|overflow|hybrid/],
+  ["rtl", /international|localization|rtl|diacritic|conformance/],
+  ["color-token", /contrast|dark|token|conformance|low-vision|theme/],
+  ["adoption", /adoption|consumer|conformance|drift|maintainer|governance|token/],
+  ["stories", /docs|reference|storybook|maintainer|governance|conformance|adoption|baseline/],
+  ["governance", /maintainer|governance|conformance|drift|consumer|compliance|baseline/],
+  ["token-drift", /token|conformance|drift|consumer|visual|maintainer|governance/],
+  ["motion", /motion|low-vision|keyboard|visitor|resilience/],
+]);
+const PERSONA_GROUP_BY_RULE = personaGroupsByRuleName();
 
-/** Persona group of a rule id: the module rule's `meta.personaGroup`, else the first group whose rule-id pattern matches; or null. */
+/** Persona group of a rule id, or null when no rule has that name. */
 export function personaGroupOf(ruleId) {
   const rule = String(ruleId || "").toLowerCase();
   // An active project custom rule routes by its own full id (its name may repeat a built-in rule's name).
   const custom = activeCustomRules().find((r) => r.meta.id === rule);
   if (custom) return custom.meta.personaGroup;
-  return MODULE_PERSONA_GROUP.get(rule.slice(rule.lastIndexOf("/") + 1)) ?? PERSONA_GROUP_PATTERNS.find(([, ruleRe]) => ruleRe && ruleRe.test(rule))?.[0] ?? null;
+  return PERSONA_GROUP_BY_RULE.get(rule.slice(rule.lastIndexOf("/") + 1)) ?? null;
 }
 
 export function mapFindingToPersonas(finding, personas = []) {
@@ -472,7 +483,10 @@ export function buildRuntimeArgs(opts = {}, rtPath = null) {
     rtArgs.push("--max-accent-area", String(resolveAccentBudget(opts.surfaceMode)));
   }
   if (opts.annotateFailures) rtArgs.push("--annotate-failures");
+  const targetTimeout = parseTargetTimeout(opts.targetTimeout);
+  if (targetTimeout !== null) rtArgs.push("--target-timeout", String(targetTimeout));
   if (opts.rootDir) rtArgs.push("--root-dir", opts.rootDir);
+  if (opts.config?.path) rtArgs.push("--config", opts.config.path);
   if (rtPath) {
     rtArgs.push("--out", rtPath);
   } else {
@@ -502,6 +516,7 @@ function canonicalizeOutputPath(absPath) {
 }
 
 export function runAuditPipeline(optsArg = {}) {
+  assertEnvPolicy();
   const opts = optsArg ?? {};
   if (typeof opts !== "object" || Array.isArray(opts)) {
     throw new Error("Audit options must be an object or null.");
@@ -967,6 +982,7 @@ export function runAuditPipeline(optsArg = {}) {
       throw new Error(`Invalid --max-accent-area '${opts.maxAccentArea}'. Expected a finite number > 0 and <= 1.`);
     }
   }
+  parseTargetTimeout(opts.targetTimeout);
   if (opts.mask !== undefined && opts.mask !== null) {
     const maskParts = splitMaskSelectors(opts.mask);
     if (maskParts.length === 0 || maskParts.some((s) => !s)) {
@@ -1121,26 +1137,9 @@ export function runAuditPipeline(optsArg = {}) {
     throw new Error("Option '--rule-set' cannot be empty. Omit the flag or pass a version such as 2026.12.");
   }
   const reqRuleSetEarly = opts.ruleSet !== undefined && opts.ruleSet !== null ? parseRuleSet(opts.ruleSet) : null;
-  if (opts.config?.locked?.includes("profile") && opts.profile && opts.profile !== opts.config.profile) {
-    throw new Error(`profile '${opts.profile}' conflicts with "profile": "${opts.config.profile ?? "unset"}", locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
-  }
-  if (opts.config?.locked?.includes("ruleSet") && reqRuleSetEarly) {
-    const reqRs = reqRuleSetEarly.join(".");
-    const cfgRs = opts.config.ruleSet !== undefined && opts.config.ruleSet !== null ? parseRuleSet(opts.config.ruleSet)?.join(".") : null;
-    if (reqRs !== cfgRs) {
-      throw new Error(`ruleSet '${reqRs}' conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
-    }
-  }
+  assertFlagsRespectLocks(opts.config, opts);
   const reqMaxBytesEarly = opts.maxFileBytes ?? opts.maxFileSize;
-  if (opts.config?.locked?.includes("maxFileSize") && reqMaxBytesEarly !== undefined && reqMaxBytesEarly !== null && reqMaxBytesEarly !== opts.config.maxFileSize) {
-    throw new Error(`maxFileSize '${reqMaxBytesEarly}' conflicts with "maxFileSize": ${opts.config.maxFileSize ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
-  }
-  if (opts.config?.locked?.includes("failOnUnanalysed") && opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null && Boolean(opts.failOnUnanalysed) !== Boolean(opts.config.failOnUnanalysed)) {
-    throw new Error(`failOnUnanalysed '${Boolean(opts.failOnUnanalysed)}' conflicts with "failOnUnanalysed": ${Boolean(opts.config.failOnUnanalysed)}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
-  }
-  if (opts.config?.locked?.includes("gateVendored") && opts.gateVendored !== undefined && opts.gateVendored !== null && Boolean(opts.gateVendored) !== Boolean(opts.config.gateVendored)) {
-    throw new Error(`gateVendored '${Boolean(opts.gateVendored)}' conflicts with "gateVendored": ${opts.config.gateVendored ?? "unset"}, locked by ${opts.config.path || opts.config.lockedBy || "config"}`);
-  }
+  const unanalysedMode = resolveUnanalysedMode(opts.failOnUnanalysed, opts.config);
 
   let tempRtDir = null;
   let finishHookWorkers = null;
@@ -1174,11 +1173,11 @@ export function runAuditPipeline(optsArg = {}) {
             (outDirKeys.has(normCmpPath(dirname(p))) && /^annotated-.*\.png$/i.test(basename(p))))
       );
     const workspaceFiles = walkWorkspace(target, { isRunOutput, outDirs: outDir ? [resolve(outDir), canonicalizeOutputPath(resolve(outDir))] : [] });
-    const recon = analyzeDirectory(scopedDir, { precollectedFiles: workspaceFiles, readText });
+    const recon = analyzeDirectory(scopedDir, { precollectedFiles: workspaceFiles, readText, config: opts.config });
     let rootRecon = null;
     if (normScope) {
       try {
-        rootRecon = analyzeDirectory(target, { precollectedFiles: workspaceFiles, readText });
+        rootRecon = analyzeDirectory(target, { precollectedFiles: workspaceFiles, readText, config: opts.config });
         const mergedPkgs = [
           ...new Set([...(recon.stack?.designSystemPackages || []), ...(rootRecon.stack?.designSystemPackages || [])]),
         ];
@@ -1198,7 +1197,7 @@ export function runAuditPipeline(optsArg = {}) {
         }
       } catch {}
     }
-    const personaLoaded = loadOrGeneratePersonas(target, recon);
+    const personaLoaded = opts.onlyFiles ? { source: "", list: [] } : loadOrGeneratePersonas(target, recon); // they label findings, they make none
 
     if (outDir) {
       writeValidatedOutputFile(join(outDir, "recon.json"), JSON.stringify(recon, null, 2) + "\n", { label: "--out/recon.json", rootDirs: outGuardRoots });
@@ -1214,11 +1213,14 @@ export function runAuditPipeline(optsArg = {}) {
     const cfgDirEarly = opts.config?.path ? dirname(opts.config.path) : target;
     const isCfgIgnoredRelTarget = (fileOrRel) => {
       if (!opts.config?.ignores?.length || !fileOrRel) return false;
-      const relCfg = relative(cfgDirEarly, resolve(target, String(fileOrRel))).replace(/\\/g, "/");
+      const relCfg = slashPath(relative(cfgDirEarly, resolve(target, String(fileOrRel))));
       return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnoredEarly(relCfg));
     };
-    const subScanFiles = workspaceFiles.filter((wf) => !isCfgIgnoredRelTarget(wf.abs || wf.full || wf.rel));
+    const subScanIgnored = new Set(workspaceFiles.filter((wf) => isCfgIgnoredRelTarget(wf.abs || wf.full || wf.rel)));
+    const subScanFiles = workspaceFiles.filter((wf) => !subScanIgnored.has(wf));
     if (Array.isArray(workspaceFiles.__failed)) subScanFiles.__failed = workspaceFiles.__failed;
+    const offFindings = []; // what config "off" removed in the token and adoption scans (the hook lists its own)
+    const onOff = (f) => offFindings.push(f);
     const hookOptions = {
       tier: "all",
       dsCss: normalizedDsCss,
@@ -1239,6 +1241,7 @@ export function runAuditPipeline(optsArg = {}) {
       gateVendored,
       vendoredDetectOnly: true,
       ...(reqMaxBytesEarly !== undefined && reqMaxBytesEarly !== null ? { maxFileBytes: reqMaxBytesEarly } : {}),
+      ...(opts.onlyFiles ? { onlyFiles: opts.onlyFiles } : {}), // the scan of the merge base below
     };
     // C5: with --jobs > 1 the per-file hook phase starts now in worker threads and runs while this thread does the
     // whole-repo phases (tokens, adoption, parity, ...); it is collected where the sequential scan used to run.
@@ -1256,6 +1259,7 @@ export function runAuditPipeline(optsArg = {}) {
         precollectedFiles: subScanFiles,
         readText,
         config: opts.config || null,
+        onOff,
         profile: opts.profile,
         defaultProfile: earlyProfile,
         ruleSet: earlyRuleSet,
@@ -1271,6 +1275,7 @@ export function runAuditPipeline(optsArg = {}) {
       precollectedFiles: subScanFiles,
       readText,
       config: opts.config || null,
+      onOff,
       profile: opts.profile,
       defaultProfile: earlyProfile,
       ruleSet: earlyRuleSet,
@@ -1294,6 +1299,7 @@ export function runAuditPipeline(optsArg = {}) {
       recon: normScope ? recon : rootRecon || recon,
       precollectedFiles: subScanFiles,
       readText,
+      config: opts.config,
     });
     const bilingualParity = auditBilingualParity(hookTarget);
     const llmsTxtCheck = checkLlmsTxt(hookTarget, {
@@ -1357,7 +1363,8 @@ export function runAuditPipeline(optsArg = {}) {
           writeFileSync(runtimeFileForDiff, rawRt, "utf8");
         }
       } else if (!runtimePassed) {
-        const missingPlaywright = /Playwright not found|Executable doesn't exist|browserType\.launch/i.test(`${rtRes.stderr || ""}\n${rtErrorEnvelope ? rawRt : ""}`);
+        // Only an environment without a usable browser: a browser that starts and crashes is a failed check, not a skipped one.
+        const missingPlaywright = /Playwright not found|Executable doesn't exist|Chromium distribution '[^']*' is not found|Host system is missing dependencies/i.test(`${rtRes.stderr || ""}\n${rtErrorEnvelope ? rawRt : ""}`);
         if (missingPlaywright && opts.allowSoftSkip) {
           runtimePassed = true;
           skippedChecks.push({ check: "runtime", reason: "Playwright/browser unavailable" });
@@ -1456,8 +1463,10 @@ export function runAuditPipeline(optsArg = {}) {
 
     const hookRes = finishHookWorkers ? finishHookWorkers() : checkTarget(hookTarget, hookOptions);
     finishHookWorkers = null;
+    const defaultExclusionOf = defaultExclusions(target, { config: opts.config });
     for (const badDir of workspaceFiles.__failed || []) {
-      const relStr = String(badDir.path || ".").replace(/\\/g, "/");
+      const relStr = slashPath(String(badDir.path || "."));
+      if (defaultExclusionOf(relStr, true) || isCfgIgnoredRelTarget(relStr) || isCfgIgnoredRelTarget(`${relStr}/`)) continue; // out of scope anyway
       if (!normScope || relStr === "." || relStr === normScope || relStr.startsWith(`${normScope}/`)) {
         hookRes.files.failed.push(badDir);
         hookRes.files.failedCount++;
@@ -1485,17 +1494,33 @@ export function runAuditPipeline(optsArg = {}) {
       const skippedNow = Array.isArray(hookRes.files.skipped) ? hookRes.files.skipped : [];
       const known = new Set(skippedNow.map((x) => x && x.path));
       const added = generatedUnanalysedInScope.filter((rel) => !known.has(rel)).map((rel) => ({ path: rel, reason: "dsaf-output" }));
-      hookRes.files.skipped = [...skippedNow, ...added].sort((a, b) => String(a.path).localeCompare(String(b.path), "en")).slice(0, 200);
+      hookRes.files.skipped = [...skippedNow, ...added].sort(cmpSkipped).slice(0, 200);
       hookRes.files.skippedCount = (hookRes.files.skippedCount || 0) + added.length;
       hookRes.files.generatedUnanalysedCount = generatedUnanalysedInScope.length;
     }
+    // Token and document files that "ignores" covers: the file scan above does not look at them, so it does not list them.
+    const alreadyExcluded = new Set(hookRes.leftOut?.excluded);
+    const ignoredDocs = [...subScanIgnored]
+      .map((wf) => slashPath(relative(scopedDir, wf.abs || wf.full || resolve(target, wf.rel))))
+      .filter((rel) => /\.(?:json\w*|mdx?)$/i.test(rel) && !rel.startsWith("../") && !alreadyExcluded.has(rel))
+      .sort((a, b) => a.localeCompare(b, "en"));
+    if (ignoredDocs.length > 0) {
+      hookRes.files.excluded = [...hookRes.files.excluded, ...ignoredDocs].slice(0, 200);
+      hookRes.files.excludedCount += ignoredDocs.length;
+      hookRes.files.ignoredCount = (hookRes.files.ignoredCount || 0) + ignoredDocs.length;
+    }
+    // files.excluded, .skipped, .failed and .generated list the first 200; here every file that this run did not judge.
+    const byPath = (...lists) => [...new Map(lists.flatMap((l) => l || []).map((x) => [typeof x === "string" ? x : x.path, x])).values()];
+    const moreLeftOut = { excluded: ignoredDocs, generated: generatedInScope, skipped: generatedUnanalysedInScope.map((path) => ({ path, reason: "dsaf-output" })) };
+    const allFiles = { ...hookRes.files };
+    for (const k of ["excluded", "skipped", "failed", "generated"]) if (allFiles[k]) allFiles[k] = byPath(allFiles[k], hookRes.leftOut?.[k], moreLeftOut[k]);
     textCacheHandle.clear();
     workspaceFiles.length = 0;
     const relScopedFile = (f) => {
       const s = String(f || "");
       if (!s) return "";
       const abs = isAbsolute(s) ? s : resolve(hookTarget, s);
-      return relative(target, abs).replace(/\\/g, "/");
+      return slashPath(relative(target, abs));
     };
     const tokenActive = (tokens.ciFindings?.active || [])
       .filter((f) => reportUnused || f.ruleId !== "dsaf/unused-ignore")
@@ -1538,6 +1563,7 @@ export function runAuditPipeline(optsArg = {}) {
       rawFindings.push(tf);
     }
 
+    const hookOnly = new Set(); // findings of the per-file rules that no other phase has reported
     for (const hf of hookActive) {
       if (hf.ruleId === "dsaf/unused-ignore" && tokenHandledLocs.has(`${hf.file}:${hf.line}:${hf.targetRuleId || ""}`)) {
         continue;
@@ -1546,32 +1572,50 @@ export function runAuditPipeline(optsArg = {}) {
       const rem = tokenKeyCounts.get(key) || 0;
       if (rem > 0) {
         tokenKeyCounts.set(key, rem - 1);
-        // A7: the token scanner has no column; the hook finding it shadows does. Same key, same order on the line.
+        // A7: a token finding without a column takes that of the hook finding it shadows. Same key, same order on the line.
         const twin = tokenByKey.get(key)[tokenByKey.get(key).length - rem];
         if (hf.column !== undefined && twin.column === undefined) twin.column = hf.column;
         continue;
       }
       rawFindings.push(hf);
+      hookOnly.add(hf);
     }
 
+    const waivedFindings = []; // every waived finding once, as the counts below
+    let waivedFloor = 0;
+    const isFloor = (f) => String(f?.tier || "").toLowerCase() === "floor";
+    const floorWaivedKeys = new Set();
     const tokenWaivedCounts = new Map();
     for (const w of tokenWaived) {
       if (isCfgIgnoredRelTarget(w.file)) continue;
       const k = `${w.file}:${w.line}:${w.ruleId}`;
+      if (isFloor(w)) floorWaivedKeys.add(k);
       tokenWaivedCounts.set(k, (tokenWaivedCounts.get(k) || 0) + 1);
     }
     const hookWaivedCounts = new Map();
     for (const w of hookWaived) {
       const k = `${w.file}:${w.line}:${w.ruleId}`;
+      if (isFloor(w)) floorWaivedKeys.add(k);
       hookWaivedCounts.set(k, (hookWaivedCounts.get(k) || 0) + 1);
     }
     let waivedTotal = 0;
+    const waivedKeys = new Map();
     for (const k of new Set([...tokenWaivedCounts.keys(), ...hookWaivedCounts.keys()])) {
-      waivedTotal += Math.max(tokenWaivedCounts.get(k) || 0, hookWaivedCounts.get(k) || 0);
+      const [nToken, nHook] = [tokenWaivedCounts.get(k) || 0, hookWaivedCounts.get(k) || 0];
+      const n = Math.max(nToken, nHook);
+      waivedTotal += n;
+      waivedKeys.set(k, nToken > nHook); // the scanner that saw more of them; the hook knows the column
+      if (floorWaivedKeys.has(k)) waivedFloor += n;
+    }
+    for (const [list, isToken] of [[hookWaived, false], [tokenWaived, true]]) {
+      for (const w of list) if (waivedKeys.get(`${w.file}:${w.line}:${w.ruleId}`) === isToken) waivedFindings.push(w);
     }
     if (adoption) {
       const mapAdoptionFile = (f) => (f === (normScope || ".") ? f : relScopedFile(f) || f || ".");
-      waivedTotal += (adoption.waivedFindings || []).filter((w) => !isCfgIgnoredRelTarget(w?.file ? mapAdoptionFile(w.file) : "")).length;
+      const adoptionWaived = (adoption.waivedFindings || []).filter((w) => !isCfgIgnoredRelTarget(w?.file ? mapAdoptionFile(w.file) : ""));
+      waivedTotal += adoptionWaived.length;
+      waivedFindings.push(...adoptionWaived.map((w) => ({ ...w, file: mapAdoptionFile(w.file) })));
+      waivedFloor += adoptionWaived.filter(isFloor).length;
       const emittedRawKeys = new Set(rawFindings.map(dedupKey));
       for (const af of adoption.findings || []) {
         if (!af || !af.ruleId) continue;
@@ -1588,6 +1632,8 @@ export function runAuditPipeline(optsArg = {}) {
     }
 
     let rtRawFindings = [];
+    let runtimeNeedsReview = [];
+    const runtimePages = []; // the pages the browser opened, as their findings name them
     // `allPassed: false` that only says "a target was not analysed" is coverage (exit 3 below), not a failed check:
     // no page failed, no Floor finding, no failed wiring or screenshot diff.
     const runtimeFailedOnlyByUnanalysed = Boolean(
@@ -1605,12 +1651,14 @@ export function runAuditPipeline(optsArg = {}) {
       for (const rf of runtime.files || []) {
         let rtFile = rf.file || "runtime";
         if (rf.sourcePath) {
-          const relSrc = relative(target, rf.sourcePath).replace(/\\/g, "/");
+          const relSrc = slashPath(relative(target, rf.sourcePath));
           if (relSrc === "") rtFile = ".";
           else if (relSrc !== ".." && !relSrc.startsWith("../") && !isAbsolute(relSrc)) rtFile = relSrc;
         }
         if (rf.file) rtFileByLabel.set(rf.file, rtFile);
+        runtimePages.push(rtFile);
       }
+      if (Array.isArray(runtime.needsReview)) runtimeNeedsReview = runtime.needsReview.map((n) => (rtFileByLabel.has(n?.file) ? { ...n, file: rtFileByLabel.get(n.file) } : n));
       const floorFilesCovered = new Set();
       for (const rtf of runtime.findings || []) {
         if (!rtf || !rtf.ruleId) continue;
@@ -1633,6 +1681,7 @@ export function runAuditPipeline(optsArg = {}) {
             ruleId: "dsaf/runtime-check-failed",
             tier: "floor",
             severity: "error",
+            engine: "dsaf",
             file: rtFile,
             line: 1,
             message: `Runtime verification failed (${rf.pageErrors?.length || 0} pageErrors, checks failed)`,
@@ -1659,9 +1708,10 @@ export function runAuditPipeline(optsArg = {}) {
         .split(/\r?\n/)
         .map((l) => l.trim())
         .find(Boolean);
+      const count = Number(/(\d+) unresolved regression/.exec(regMsg)?.[1]); // the comparison is a run of its own
       let regFile = "audit-diff.md";
       if (regressionDiff.reportFile) {
-        const relReg = relative(target, regressionDiff.reportFile).replace(/\\/g, "/");
+        const relReg = slashPath(relative(target, regressionDiff.reportFile));
         if (relReg && relReg !== ".." && !relReg.startsWith("../") && !isAbsolute(relReg)) {
           regFile = relReg;
         }
@@ -1672,12 +1722,13 @@ export function runAuditPipeline(optsArg = {}) {
         severity: "error",
         file: regFile,
         line: 1,
+        ...(count > 0 ? { defectCount: count } : {}),
         message: regMsg ? regMsg.slice(0, 240) : "Scorecard regression detected against baseline.",
       });
     }
+    const dmRel = designMdReport ? slashPath(relative(target, resolvedDesignMdPath)) : "";
+    const dmFileDisplay = dmRel && dmRel !== ".." && !dmRel.startsWith("../") && !isAbsolute(dmRel) ? dmRel : designMdReport?.file;
     if (designMdReport) {
-      const dmRel = relative(target, resolvedDesignMdPath).replace(/\\/g, "/");
-      const dmFileDisplay = dmRel && dmRel !== ".." && !dmRel.startsWith("../") && !isAbsolute(dmRel) ? dmRel : designMdReport.file;
       for (const df of designMdReport.findings || []) {
         rawFindings.push({
           ...df,
@@ -1713,17 +1764,23 @@ export function runAuditPipeline(optsArg = {}) {
     // Receipt drift, stale provenance, manifest coverage: doctor's checks as findings (nothing when their files are absent).
     rawFindings.push(...integrityFindings(target, { scope: normScope || undefined, config: opts.config || null }));
 
+    const phaseKey = (f) => `${f.ruleId}\0${f.file}\0${f.line}`;
+    const otherPhaseKeys = changedLineMap ? new Set(rawFindings.filter((f) => !hookOnly.has(f)).map(phaseKey)) : null;
+
     // ponytail: library default "strict" (every Floor rule plus axe best-practice rules); the CLI passes --profile (default wcag22-aa).
     const cfg = opts.config || null;
     const gateProfile = opts.profile || cfg?.profile || opts.defaultProfile || "strict";
     const cfgIgnored = ignoreMatcher(cfg);
     const cfgDir = cfg?.path ? dirname(cfg.path) : target;
+    // What config "off" removed. Two scanners can report one finding: count it once, by the key the merge above uses.
+    const offKeys = new Set([...offFindings, ...hookRes.offFindings].map((f) => dedupKey({ ...f, file: relScopedFile(f.file) || f.file })));
     let profiled = applyConfigRules(
-      applyGateProfile(rawFindings, gateProfile, { ruleSet: earlyRuleSet }),
-      cfg
+      applyGateProfile(rawFindings, gateProfile, { ruleSet: earlyRuleSet, config: cfg }),
+      cfg,
+      (f) => offKeys.add(dedupKey(f))
     ).filter((f) => {
       if (!f.file || !cfg?.ignores?.length) return true;
-      const relCfg = relative(cfgDir, resolve(target, String(f.file))).replace(/\\/g, "/");
+      const relCfg = slashPath(relative(cfgDir, resolve(target, String(f.file))));
       return !(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnored(relCfg));
     });
     // Vendored and generated files (found by the hook phase, keyed relative to the scanned directory): every scanner's
@@ -1745,15 +1802,18 @@ export function runAuditPipeline(optsArg = {}) {
     profiled = fileKindDemotion.findings;
     Object.assign(hookRes.files, fileKindFilesSection(fileKindDemotion));
     // D5: central .dsaf/waivers.json over the merged findings of every scanner (final tiers, after profile and config).
-    const centralWaivers = applyCentralWaivers(profiled, opts.waivers || null, {
+    const waiverOptions = {
       allowFloorWaivers: Boolean(cfg?.allowFloorWaivers),
       profile: gateProfile,
       ruleSet: earlyRuleSet || null,
       config: cfg,
       reportRoot: target,
       absPath: (f) => resolve(target, String(f.file || "")),
-    });
+    };
+    const centralWaivers = applyCentralWaivers(profiled, opts.waivers || null, waiverOptions);
     waivedTotal += centralWaivers.waived.length;
+    waivedFindings.push(...centralWaivers.waived);
+    waivedFloor += centralWaivers.waived.filter(isFloor).length;
     const ciFindingsList = [...centralWaivers.active].sort((a, b) => {
       const ra = TIER_RANK[a.tier] ?? 9;
       const rb = TIER_RANK[b.tier] ?? 9;
@@ -1767,6 +1827,21 @@ export function runAuditPipeline(optsArg = {}) {
     for (const f of ciFindingsList) f.personaIds = mapFindingToPersonas(f, personaLoaded.list);
     const rawFindingsWithPersonas = ciFindingsList;
 
+    // For another run in this one.
+    const sameOptions = {
+      target,
+      config: cfg,
+      profile: opts.profile,
+      defaultProfile: opts.defaultProfile,
+      ruleSet: opts.ruleSet,
+      maxFileBytes: opts.maxFileBytes,
+      maxFileSize: opts.maxFileSize,
+      gateVendored: opts.gateVendored,
+      reportUnusedIgnores: reportUnused,
+      includeDemos: opts.includeDemos,
+      rtl: opts.rtl,
+    };
+    let mergeBase = null;
     // --changed-lines: mark every finding; only "pre-existing" ones are left out of the gate below.
     if (changedLineMap) {
       const rtKey = (f) => `${f.ruleId}\0${f.file || ""}\0${f.line || 0}\0${f.message || ""}`;
@@ -1774,18 +1849,80 @@ export function runAuditPipeline(optsArg = {}) {
       classifyFindingsByChangedLines(rawFindingsWithPersonas, changedLineMap, target, {
         isProjectFinding: (f) => rtKeys.has(rtKey(f)),
       });
+      mergeBase = confirmPreExisting(changedLineMap, target, [rawFindingsWithPersonas], ({ files, was, wanted }) => {
+        const dsCss = normalizedDsCss.flatMap((p) => p.split(",")).map((p) => was(p) || was(resolve(scopedDir, p.trim()))).filter(Boolean);
+        const dir = files.every((name) => isSameOrUnder(scopedDir, resolve(target, name))) ? scopedDir : target; // a file moved into --scope
+        // Most findings come from the per-file rules alone. Then the phases that read the whole repository stay out of it.
+        // (An unused ignore is reported when no phase uses it, so it needs them all.)
+        if (!wanted.some((f) => f.ruleId === "dsaf/unused-ignore" || otherPhaseKeys.has(phaseKey(f)))) {
+          const { precollectedFiles: _walk, readText: _cache, ...options } = hookOptions;
+          const old = checkTarget(dir, { ...options, dsCss, onlyFiles: files, jobs: 1, cacheDir: null, vendoredDetectOnly: false });
+          const fromTarget = (list) => list.map((x) => ({ ...x, ...(x.file ? { file: slashPath(relative(target, resolve(dir, String(x.file)))) } : { path: slashPath(relative(target, resolve(dir, String(x.path)))) }) }));
+          return Object.assign([fromTarget(old.active)], { waived: fromTarget(old.waived), files: Object.fromEntries(["failed", "skipped", "excluded", "generated"].map((kind) => [kind, fromTarget(old.files?.[kind] ?? [])])) });
+        }
+        const designMdPath = opts.designMdPath && was(resolvedDesignMdPath); // the file, also when the option names its directory
+        const old = runAuditPipeline({
+          ...sameOptions,
+          jobs: 1,
+          dsCss,
+          ...(designMdPath ? { designMdPath } : {}),
+          ...(dir === target ? {} : { scope: normScope }),
+          onlyFiles: files,
+        });
+        return Object.assign([old.ciFindings], { waived: old.waivedFindings, files: old.files });
+      }, findingBaselineDoc ? { waived: waivedFindings, scope: normScope, baseline: resolve(opts.findingBaselinePath) } : {});
+      // The scan of the merge base does not read central waivers. Those of now count there too.
+      if (mergeBase && opts.waivers) {
+        const { active, waived } = mergeBase.view(() => applyCentralWaivers(mergeBase.findings, opts.waivers, waiverOptions));
+        const isActive = new Set(active);
+        mergeBase.findings = mergeBase.findings.filter((f) => isActive.has(f));
+        mergeBase.waived.push(...waived);
+      }
     }
     const isGating = (f) => f.scope !== "pre-existing";
 
+    const saysItRan = { optionalChecks: [...(reportUnused ? ["report-unused-ignores"] : []), ...(opts.rtl ? ["rtl"] : [])] };
     let findingBaselineDiff = null;
     let effectiveFindings = rawFindingsWithPersonas;
     if (findingBaselineDoc) {
-      const bDiff = diffFindingsAgainstBaseline(rawFindingsWithPersonas, findingBaselineDoc, {
-        repoRoot: target,
-        crossOsRatchet: Boolean(opts.crossOsRatchet),
-        profile: gateProfile,
-        ruleSet: opts.ruleSet || cfg?.ruleSet,
-      });
+      const run = {
+        schema: "dsaf-audit/1",
+        files: allFiles,
+        waivedFindings,
+        scope: normScope,
+        ...saysItRan,
+        config: cfg && policyEffect(cfg),
+        designMd: designMdReport && { file: dmFileDisplay },
+        runtime: runtime && { pages: runtimePages, options: runtime.options, needsReview: runtimeNeedsReview },
+        regressionDiff,
+        findingBaselineDiff: true,
+        changedLines: Boolean(changedLineMap),
+        waivers: opts.waivers,
+        tokens: { leftOut: tokens.leftOut },
+        recon: { recommendedMode: recon.recommendedMode, projectMode: rootRecon?.recommendedMode },
+        adoption: { storyCoverageApplicable: Boolean(adoption.storyCoverage?.applicable) },
+        ciFindings: rawFindingsWithPersonas,
+      };
+      const compare = (run, warnMismatch, whole) =>
+        diffFindingsAgainstBaseline(run.ciFindings, findingBaselineDoc, {
+          repoRoot: target,
+          baselinePath: opts.findingBaselinePath,
+          whole,
+          crossOsRatchet: Boolean(opts.crossOsRatchet),
+          profile: gateProfile,
+          ruleSet: opts.ruleSet || cfg?.ruleSet,
+          run,
+          warnMismatch,
+          base: mergeBase,
+        });
+      let bDiff = compare(run);
+      // A new finding that can come from what --scope leaves out, such as a use of a token in another package, or an entry that
+      // can have left the scope: the project decides.
+      if (normScope && needsWholeRun(bDiff)) {
+        const { changedLines, waivers, dsCss, jobs } = opts;
+        const whole = runAuditPipeline({ ...sameOptions, changedLines, waivers, dsCss, jobs, maxFindingsInSummary: 0 });
+        bDiff = compare(withoutOverruled(run, whole, target), false, whole);
+      }
       findingBaselineDiff = {
         schema: bDiff.schema,
         baselineFile: opts.findingBaselinePath,
@@ -1803,6 +1940,8 @@ export function runAuditPipeline(optsArg = {}) {
         newFindings: bDiff.newFindings,
         movedFindings: bDiff.movedFindings,
         resolvedBaselineEntries: bDiff.resolvedBaselineEntries,
+        ...(bDiff.notJudgedCount ? { notJudgedCount: bDiff.notJudgedCount } : {}),
+        ...(bDiff.waivedCount ? { waivedCount: bDiff.waivedCount } : {}),
         ...(bDiff.ratchet ? { ratchet: bDiff.ratchet } : {}),
       };
       // --changed-lines + baseline: a finding gates only when it is both not baselined and not pre-existing, so
@@ -1822,7 +1961,7 @@ export function runAuditPipeline(optsArg = {}) {
       // so a baseline can neither hide it nor match it; any gate it could fail is already failed by the findings it counts.
       const drift = bDiff.newFindings.filter((f) => (f.tier === "floor" || f.tier === "reflex") && isGating(f));
       if (drift.length > 0) {
-        const fbRel = relative(target, resolve(opts.findingBaselinePath)).replace(/\\/g, "/");
+        const fbRel = slashPath(relative(target, resolve(opts.findingBaselinePath)));
         const [driftSummary] = applyConfigRules(
           applyGateProfile(
             [
@@ -1840,7 +1979,7 @@ export function runAuditPipeline(optsArg = {}) {
               },
             ],
             gateProfile,
-            { ruleSet: earlyRuleSet }
+            { ruleSet: earlyRuleSet, config: cfg }
           ),
           cfg
         );
@@ -1853,6 +1992,13 @@ export function runAuditPipeline(optsArg = {}) {
         }
       }
     }
+
+    // --changed-lines: a policy file changed by the same diff is always reported, first, so no cut list drops it.
+    const policyChanges = changedLineMap
+      ? policyChangeFindings(changedLineMap, target, { config: cfg, paths: [opts.waivers?.path, opts.findingBaselinePath] })
+      : [];
+    for (const f of policyChanges) f.personaIds = []; // for the reviewer, not a persona's experience of the page
+    if (policyChanges.length > 0) effectiveFindings = [...policyChanges, ...effectiveFindings];
 
     const effFailOn = opts.failOn !== undefined && opts.failOn !== null ? assertFailOn(String(opts.failOn)) : "floor";
     const blocksByFailOn = (tier) =>
@@ -1883,6 +2029,7 @@ export function runAuditPipeline(optsArg = {}) {
       reflex: gatingFindings.filter((f) => f.tier === "reflex").length,
       finish: gatingFindings.filter((f) => f.tier === "finish").length,
       waived: waivedTotal,
+      ...(waivedFloor > 0 ? { waivedFloor } : {}),
       waiversExpired: centralWaivers.summary.expired,
       waiversExpiringSoon: centralWaivers.summary.expiringSoon,
       unusedIgnores: gatingFindings.filter(
@@ -1896,29 +2043,10 @@ export function runAuditPipeline(optsArg = {}) {
       opts.isProtectedBranch !== undefined
         ? Boolean(opts.isProtectedBranch)
         : process.env.GITHUB_REF_PROTECTED === "true" ||
-          /^(?:main|master|release\/.+)$/i.test(String(process.env.GITHUB_REF_NAME || ""));
-    const ciVerdict = computeCiVerdict({
-      floorCount: ciGate.floor,
-      reflexCount: ciGate.reflex,
-      finishCount: ciGate.finish,
-      skippedChecks,
-      isProtectedBranch,
-      failOnSoftSkip: Boolean(opts.failOnSoftSkip),
-      files: hookRes.files,
-      failOnUnanalysed:
-        opts.failOnUnanalysed !== undefined && opts.failOnUnanalysed !== null
-          ? Boolean(opts.failOnUnanalysed)
-          : Boolean(opts.config?.failOnUnanalysed),
-      failOn: effFailOn,
-      gateFailures: [
-        !runtimePassed && "runtime",
-        !regressionGatePassed && "regression",
-        opts.failOnNew && findingBaselineDiff && !findingBaselineDiff.passed && "fail-on-new",
-        opts.failOnUnusedIgnores && ciGate.unusedIgnores > 0 && "unused-ignores",
-      ],
-    });
+          // On a pull request GITHUB_REF_NAME is "<number>/merge"; GITHUB_BASE_REF is the branch it would merge into.
+          [process.env.GITHUB_REF_NAME, process.env.GITHUB_BASE_REF].some((ref) => /^(?:main|master|release\/.+)$/i.test(String(ref || "")));
     // A runtime target that could not be loaded (audit-runtime exit 3 with its report, `unanalysedTargets`) makes the
-    // whole run incomplete: exit 3, ahead of the gate's 1, as `dsaf runtime` itself does. Every report is still written.
+    // whole run incomplete. Every report is still written.
     const runtimeUnanalysed = runtime && Array.isArray(runtime.unanalysedTargets) ? runtime.unanalysedTargets.filter((u) => u && typeof u === "object") : [];
     const runtimeCoverageStatus = runtime
       ? runtimeUnanalysed.length > 0 || runtime.coverageStatus === "incomplete" || runtimeExitStatus === 3
@@ -1927,16 +2055,28 @@ export function runAuditPipeline(optsArg = {}) {
         ? runtime.coverageStatus
         : null
       : null;
-    if (runtimeCoverageStatus === "incomplete") {
-      ciVerdict.status = "incomplete";
-      ciVerdict.exitCode = 3;
-      ciVerdict.passed = false;
-      if (ciVerdict.coverageStatus !== undefined) ciVerdict.coverageStatus = "incomplete";
-    }
+    const ciVerdict = computeCiVerdict({
+      floorCount: ciGate.floor,
+      reflexCount: ciGate.reflex,
+      finishCount: ciGate.finish,
+      skippedChecks,
+      isProtectedBranch,
+      failOnSoftSkip: Boolean(opts.failOnSoftSkip),
+      files: hookRes.files,
+      failOnUnanalysed: unanalysedMode,
+      failOn: effFailOn,
+      runtimeIncomplete: runtimeCoverageStatus === "incomplete",
+      gateFailures: [
+        !runtimePassed && "runtime",
+        !regressionGatePassed && "regression",
+        opts.failOnNew && findingBaselineDiff && !findingBaselineDiff.passed && "fail-on-new",
+        opts.failOnUnusedIgnores && ciGate.unusedIgnores > 0 && "unused-ignores",
+      ],
+    });
     if (absSarif) {
       writeValidatedOutputFile(
         absSarif,
-        JSON.stringify(formatSarif(effectiveFindings, { toolVersion: CI_REPORT_VERSION, repoRoot: target, maxResults: opts.sarifMaxResults }), null, 2) + "\n",
+        JSON.stringify(formatSarif(effectiveFindings, { toolVersion: CI_REPORT_VERSION, repoRoot: target, maxResults: opts.sarifMaxResults, notices: gateNotices(ciVerdict, { files: hookRes.files, unanalysedTargets: runtimeUnanalysed }), exitCode: ciVerdict.exitCode }), null, 2) + "\n",
         { label: "--sarif", rootDirs: outGuardRoots }
       );
     }
@@ -1954,24 +2094,28 @@ export function runAuditPipeline(optsArg = {}) {
       };
     });
 
-    const failOnNewPassed = !opts.failOnNew || !findingBaselineDiff || findingBaselineDiff.passed;
     const summary = {
       schema: "dsaf-audit/1",
       engine_version: PIPELINE_VERSION,
       generated: deterministicNowIso(),
       dataTier: "tier_0_readonly",
       target,
-      passed: runtimePassed && regressionGatePassed && failOnNewPassed && ciVerdict.passed,
+      ...(normScope ? { scope: normScope } : {}),
+      passed: ciVerdict.passed,
       ciGate,
       ciVerdict,
       profile: gateProfile,
       ...(earlyRuleSet ? { ruleSet: earlyRuleSet.join(".") } : {}),
       ...(opts.waivers ? { waivers: { ...centralWaivers.summary, waived: waivedTotal, findings: centralWaivers.waived } } : {}),
-      ...(cfg ? { config: { path: cfg.path || "inline", hash: cfg.hash || "inline" } } : {}),
-      files: hookRes.files,
+      ...(cfg ? { config: { path: portableConfigPath(cfg.path, target), hash: cfg.hash || "inline", ...policyEffect(cfg, offKeys.size) } } : {}),
+      // Where the waived findings are, for a comparison with a baseline ("waivers.findings" has the reasons of central ones).
+      ...(waivedFindings.length > 0 ? { waivedFindings: waivedFindings.map(whereOf) } : {}),
+      ...saysItRan,
+      files: opts.maxFindingsInSummary === 0 ? allFiles : hookRes.files,
       unknownValues: hookRes.unknownValues,
       recon: {
         recommendedMode: recon.recommendedMode,
+        ...(rootRecon ? { projectMode: rootRecon.recommendedMode } : {}),
         topologyLabel: recon.topologyLabel,
         surfaceMode: recon.surfaceMode || "persuade",
         estimatedMaturity: recon.estimatedMaturity,
@@ -1984,6 +2128,9 @@ export function runAuditPipeline(optsArg = {}) {
         target: tokens.target,
         filesScanned: tokens.filesScanned,
         dtcgTokenCount: tokens.dtcg?.tokenCount ?? 0,
+        // What the token scan did not read, for a comparison with a baseline.
+        leftOutCount: tokens.leftOut.length,
+        ...(opts.maxFindingsInSummary === 0 || tokens.leftOut.length <= 200 ? { leftOut: tokens.leftOut } : {}),
         drift: tokens.drift,
       },
       personas: {
@@ -1997,6 +2144,8 @@ export function runAuditPipeline(optsArg = {}) {
             browser: runtime.browser || (opts.browser ? String(opts.browser).trim().toLowerCase() : "chromium"),
             axeLoaded: Boolean(runtime.axeLoaded),
             filesCount: runtime.files?.length ?? 0,
+            pages: runtimePages,
+            ...(runtime.options ? { options: runtime.options } : {}),
             computedVarsSampled: runtime.files?.[0]?.computedVars ? Object.keys(runtime.files[0].computedVars).length : 0,
             ...(runtime.slopScore !== undefined ? { slopScore: runtime.slopScore } : {}),
             ...(runtime.craftQuality !== undefined ? { craftQuality: runtime.craftQuality } : {}),
@@ -2013,7 +2162,7 @@ export function runAuditPipeline(optsArg = {}) {
             ...(runtime.lighthouse !== undefined ? { lighthouse: runtime.lighthouse } : {}),
             ...(runtimeCoverageStatus ? { coverageStatus: runtimeCoverageStatus } : {}),
             unanalysedTargets: runtimeUnanalysed,
-            needsReview: Array.isArray(runtime.needsReview) ? runtime.needsReview : [],
+            needsReview: runtimeNeedsReview,
           }
         : null,
       figmaDiff: figmaDiff
@@ -2032,10 +2181,7 @@ export function runAuditPipeline(optsArg = {}) {
         : null,
       designMd: designMdReport
         ? {
-            file: (() => {
-              const dmRel = relative(target, resolvedDesignMdPath).replace(/\\/g, "/");
-              return dmRel && dmRel !== ".." && !dmRel.startsWith("../") && !isAbsolute(dmRel) ? dmRel : designMdReport.file;
-            })(),
+            file: dmFileDisplay,
             format: designMdReport.designMdFormat,
             passed: designMdReport.passed,
             name: designMdReport.metadata?.name || null,
@@ -2140,6 +2286,9 @@ export function writeFindingsNdjson(absPath, findings, guardRoots = null) {
   );
 }
 
+/** What identifies a finding: its rule and its place. */
+const whereOf = (f) => Object.fromEntries(["ruleId", "tier", "file", "line", "column", "message", "engine", "selector", "url", "route", "storyId", "component", "pattern", "kind", "tell", "dimension", "category", "label", "visibleLabel", "accessibleName"].filter((k) => f[k] !== undefined && f[k] !== null).map((k) => [k, f[k]]));
+
 // C3: a serialized summary carries at most `cap` findings (they are sorted Floor first) and says so in `truncated`.
 // At or below the cap the summary object is returned untouched, so small runs serialize byte for byte as before.
 export const MAX_FINDINGS_IN_SUMMARY_DEFAULT = 1000;
@@ -2169,11 +2318,12 @@ export function capSummaryFindings(summary, cap = MAX_FINDINGS_IN_SUMMARY_DEFAUL
   };
   const adoption = capLists(summary?.adoption, "adoption");
   const tokens = capLists(summary?.tokens, "tokens");
+  const waivedFindings = capLists(summary?.waivedFindings, "waivedFindings");
   const hasLists = Object.keys(lists).length > 0;
   if (total <= limit && !hasLists) return summary;
   return {
     ...summary,
-    ...(hasLists ? { adoption, tokens } : {}),
+    ...(hasLists ? { adoption, tokens, ...(waivedFindings ? { waivedFindings } : {}) } : {}),
     ciFindings: total > limit ? summary.ciFindings.slice(0, limit) : summary.ciFindings,
     truncated: { total, included: Math.min(total, limit), ...(hasLists ? { lists } : {}) },
   };
@@ -2204,7 +2354,7 @@ export function renderCheckSummary(summary) {
   const cg = summary.ciGate || { floor: 0, reflex: 0 };
   const r = summary.recon || {};
   const d = summary.tokens?.drift || {};
-  const status = summary.passed ? "PASS" : summary.runtime?.coverageStatus === "incomplete" ? "INCOMPLETE" : "FAIL";
+  const status = verdictLabel(summary.ciVerdict, summary.passed);
   const complianceStr = d.tokenCompliancePct == null ? "N/A" : `${d.tokenCompliancePct}%`;
   const adoptPart =
     summary.adoption?.componentAdoptionPct != null ? ` · Adoption: ${summary.adoption.componentAdoptionPct}%` : "";
@@ -2212,12 +2362,15 @@ export function renderCheckSummary(summary) {
     ? ` · Diff: ${summary.diffClassification.bucket} (${summary.diffClassification.score})`
     : "";
   const basePart = summary.findingBaselineDiff
-    ? ` · Baseline: ${summary.findingBaselineDiff.newCount} new / ${summary.findingBaselineDiff.baselinedCount} baselined (${summary.findingBaselineDiff.baselinedByTier?.floor ?? 0} Floor) / ${summary.findingBaselineDiff.movedCount ?? 0} moved / ${summary.findingBaselineDiff.resolvedCount} resolved`
+    ? ` · Baseline: ${summary.findingBaselineDiff.newCount} new / ${summary.findingBaselineDiff.baselinedCount} baselined (${summary.findingBaselineDiff.baselinedByTier?.floor ?? 0} Floor) / ${summary.findingBaselineDiff.movedCount ?? 0} moved / ${summary.findingBaselineDiff.resolvedCount} resolved${baselineRestText(summary.findingBaselineDiff, " / ")}`
     : "";
   const lines = [
     `DSAF Check (${status}) — Mode ${r.recommendedMode || "P"} (${r.surfaceMode || "persuade"}) · Compliance: ${complianceStr}${adoptPart}${diffPart}${basePart}`,
     `Floor blockers: ${cg.floor} · Reflex warnings: ${cg.reflex} · Personas checked: ${summary.personas?.count ?? 0}`,
   ];
+  if (summary.findingBaselineDiff?.notice) lines.push(`Baseline: ${summary.findingBaselineDiff.notice}`);
+  if (policyLine(summary)) lines.push(`Policy: ${policyLine(summary)}`);
+  if (changedPolicyFiles(summary).length > 0) lines.push(`Policy changed in this diff: ${changedPolicyFiles(summary).join(", ")} — review it: it decides what this gate reports`);
   const cl = summary.changedLines;
   if (cl) {
     lines.push(
@@ -2228,7 +2381,7 @@ export function renderCheckSummary(summary) {
   if (cov) {
     const notAnalysed = [...(cov.failed || []), ...(cov.skipped || [])];
     lines.push(
-      `Files: ${cov.analysed} analysed · ${cov.skippedCount} skipped · ${cov.failedCount} failed · ${cov.excludedCount} excluded by default patterns` +
+      `Files: ${cov.analysed} analysed · ${cov.skippedCount} skipped · ${cov.failedCount} failed · ${formatExcluded(cov)}` +
         (cov.generatedCount > 0
           ? ` · ${cov.generatedCount} DSAF report file${cov.generatedCount === 1 ? "" : "s"} ignored` +
             (cov.generatedUnanalysedCount > 0 ? ` (${cov.generatedUnanalysedCount} outside this run's output, counted as not analysed)` : "")
@@ -2237,6 +2390,7 @@ export function renderCheckSummary(summary) {
     );
     for (const x of notAnalysed.slice(0, 5)) lines.push(`  - not analysed: ${x.path} (${x.reason})`);
     if (notAnalysed.length > 5) lines.push(`  - … ${notAnalysed.length - 5} more in --json files`);
+    for (const line of unanalysedWayOut(cov, unanalysedModeOf(summary))) lines.push(`  ${line}`);
     // Vendored and generated files: one line, so moving their findings to Finish is never silent.
     if (cov.vendoredCount > 0) lines.push(formatVendoredSummary(cov));
     if (formatFileKindSummary(cov)) lines.push(formatFileKindSummary(cov));
@@ -2268,8 +2422,8 @@ export function renderCheckSummary(summary) {
   }
   // `fix --dry-run` is suggested only when a reported finding would be planned by it: its rule has an automatic fix
   // (rule-metadata.mjs `fixable`) and, like fix-floor.mjs, the finding is Floor or was not demoted by the profile or
-  // config. For rules whose findings tell their own fixable form (a hardcoded color's `tokenFix` marker, a
-  // focus-outline-keyboard-only Tailwind ring token versus a CSS `:focus` rule), the finding-level predicate
+  // config. For rules whose findings tell their own fixable form (a
+  // focus-outline-keyboard-only Tailwind ring token versus a CSS `:focus` rule; a color is only listed without --rule), the finding-level predicate
   // fix-floor.mjs plans with decides (token-fix.mjs `findingFixPlannable`). The planner itself does not run here, so
   // `check` stays as fast as before.
   const fixableCount = findings.filter((f) => {
@@ -2291,6 +2445,40 @@ export function renderCheckSummary(summary) {
   return lines.map(escCtl).join("\n") + "\n";
 }
 
+/** The one line that says what the project's policy took out of this result, or null when it took out nothing. */
+function policyLine(summary) {
+  const c = summary.config || {};
+  const waived = summary.ciGate?.waived || 0;
+  const parts = [
+    c.rulesOff && `${c.rulesOff.length} rule(s) off (${c.rulesOff.slice(0, 5).join(", ")}${c.rulesOff.length > 5 ? ", …" : ""}; ${c.offFindingsCount} finding(s) removed)`,
+    c.ignoreGlobs && `${c.ignoreGlobs} ignore glob(s) (${summary.files?.ignoredCount || 0} path(s) left out)`,
+    waived > 0 && `${waived} finding(s) waived (${summary.ciGate.waivedFloor || 0} Floor)`,
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+/** Paths of the policy files that the diff of a --changed-lines run touches (dsaf/policy-changed). */
+const changedPolicyFiles = (summary) => (summary.ciFindings || []).filter((f) => f.ruleId === "dsaf/policy-changed").map((f) => f.file);
+
+/** The mode unanalysedWayOut takes: false when the run accepts unanalysed files (--no-fail-on-unanalysed). */
+const unanalysedModeOf = (summary) => (summary.ciVerdict?.unanalysedPolicy === "off" ? false : undefined);
+
+/** Markdown bullets for the files the run did not judge, and the way out; none when every file in scope was analysed. */
+function unanalysedMarkdown(summary) {
+  const cov = summary.files;
+  if (!cov) return [];
+  const listed = [...(cov.failed || []), ...(cov.skipped || [])];
+  const total = (cov.failedCount || 0) + (cov.skippedCount || 0);
+  if (total === 0) return cov.analysed === 0 ? ["- **Files:** no UI file was analysed; this is not a pass on your code."] : [];
+  const shown = listed.slice(0, 10);
+  return [
+    `- **Files not analysed:** ${total} (${cov.analysed} analysed, ${cov.skippedCount || 0} skipped, ${cov.failedCount || 0} failed)`,
+    ...shown.map((x) => `  - ${formatMdCodeSpan(String(x.path ?? ""), false)} (${escMdInline(String(x.reason ?? ""))})`),
+    ...(total > shown.length ? [`  - and ${total - shown.length} more; \`files\` in audit-summary.json lists them`] : []),
+    ...unanalysedWayOut(cov, unanalysedModeOf(summary)).map((line) => `- **Way out:** ${escMdInline(line)}`),
+  ];
+}
+
 export function renderAuditMarkdown(summary) {
   const d = summary.tokens.drift;
   const r = summary.recon;
@@ -2301,12 +2489,17 @@ export function renderAuditMarkdown(summary) {
     "",
     `- **Target:** ${formatMdCodeSpan(portableTargetPath(summary.target), false)}`,
     `- **Topology / Surface / Maturity:** \`Mode ${escCell(r.recommendedMode)}\` (${escCell(String(r.topologyLabel || "").replace(/^Mode\s+[SCP]\s+[—-]\s+/i, ""))}) | Surface: ${formatMdCodeSpan(r.surfaceMode || "persuade", false)} | ${formatMdCodeSpan(r.estimatedMaturity, false)} | \`T2-Mock required: ${Boolean(r.t2MockRequired)}\``,
-    `- **Pipeline Status:** ${summary.passed ? "PASS" : summary.runtime?.coverageStatus === "incomplete" ? "INCOMPLETE" : "FAIL"}`,
+    `- **Pipeline Status:** ${verdictLabel(summary.ciVerdict, summary.passed)}`,
     ...(summary.runtime?.unanalysedTargets?.length > 0
       ? [`- **Runtime targets not analysed:** ${summary.runtime.unanalysedTargets.map((u) => `${formatMdCodeSpan(String(u.target ?? ""), false)} (${escMdInline(String(u.reason ?? ""))})`).join(", ")}`]
       : []),
+    ...unanalysedMarkdown(summary),
     ...(summary.unknownValues?.count > 0 ? [`- **Unknown values:** ${formatUnknownValues(summary.unknownValues)}`] : []),
     `- **CI Gate & Waivers:** Floor=${cg.floor} · Reflex=${cg.reflex} · Finish=${cg.finish} · Waived=${cg.waived} (expired waivers=${cg.waiversExpired ?? 0}, expiring within 30 days=${cg.waiversExpiringSoon ?? 0}) · Unused Ignores=${cg.unusedIgnores}`,
+    ...(policyLine(summary) ? [`- **Policy:** ${escMdInline(policyLine(summary))}`] : []),
+    ...(changedPolicyFiles(summary).length > 0
+      ? [`- **Policy changed in this diff:** ${changedPolicyFiles(summary).map((p) => formatMdCodeSpan(p, false)).join(", ")}. Review it: it decides what this gate reports.`]
+      : []),
     ...(summary.files?.vendoredCount > 0 ? [`- **Vendored files:** ${escMdInline(formatVendoredSummary(summary.files).replace(/^Vendored: /, ""))}`] : []),
     ...(formatFileKindSummary(summary.files) ? [`- **Story and example files:** ${escMdInline(formatFileKindSummary(summary.files).replace(/^Story and example files: /, ""))}`] : []),
     "",
@@ -2404,7 +2597,7 @@ export function renderAuditMarkdown(summary) {
     lines.push(
       "## Churn-Proof Finding Baseline Diff",
       "",
-      `- **Summary:** New=${fb.newCount} · Baselined=${fb.baselinedCount} (Floor=${fb.baselinedByTier?.floor ?? 0} · Reflex=${fb.baselinedByTier?.reflex ?? 0} · Finish=${fb.baselinedByTier?.finish ?? 0}) · Moved=${fb.movedCount ?? 0} · Resolved=${fb.resolvedCount} (scope=${fb.scopeNew ? "new" : "all"})`,
+      `- **Summary:** New=${fb.newCount} · Baselined=${fb.baselinedCount} (Floor=${fb.baselinedByTier?.floor ?? 0} · Reflex=${fb.baselinedByTier?.reflex ?? 0} · Finish=${fb.baselinedByTier?.finish ?? 0}) · Moved=${fb.movedCount ?? 0} · Resolved=${fb.resolvedCount}${fb.notJudgedCount > 0 ? ` · Not judged=${fb.notJudgedCount}` : ""}${fb.waivedCount > 0 ? ` · Waived=${fb.waivedCount}` : ""} (scope=${fb.scopeNew ? "new" : "all"})`,
       ...(fb.notice ? [`- **Note:** ${escMdInline(fb.notice)}`] : []),
       ""
     );
@@ -2437,7 +2630,7 @@ async function runSelfTest() {
     buildRuntimeArgs,
     capSummaryFindings,
     mapFindingToPersonas,
-    PERSONA_GROUP_PATTERNS,
+    PERSONA_TEXT_BY_GROUP,
     personaGroupOf,
     PIPELINE_VERSION,
     renderAuditMarkdown,
@@ -2473,6 +2666,7 @@ const PIPELINE_CLI_OPTIONS = {
   "focus-aaa": { type: "boolean", default: false },
   "reflow-400": { type: "boolean", default: false },
   "max-accent-area": { type: "string" },
+  "target-timeout": { type: "string" },
   "annotate-failures": { type: "boolean", default: false },
   "inline-screenshots": { type: "boolean", default: false },
   "ds-css": { type: "string", multiple: true, default: [] },
@@ -2491,6 +2685,7 @@ const PIPELINE_CLI_OPTIONS = {
   "fail-on-new": { type: "boolean", default: false },
   "fail-on-soft-skip": { type: "boolean", default: false },
   "fail-on-unanalysed": { type: "boolean", default: false },
+  "no-fail-on-unanalysed": { type: "boolean", default: false },
   "gate-vendored": { type: "boolean", default: false },
   "fail-on-unused-ignores": { type: "boolean", default: false },
   cache: { type: "boolean", default: false },
@@ -2528,9 +2723,9 @@ function main() {
 
   if (values.help) {
     console.log(cliUsage(
-      "Usage: node skill/scripts/audit-pipeline.mjs <target> [--url <url>] [--routes /,/about] [--cdp <port|url>] [--target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--annotate-failures] [--inline-screenshots] [--extended-viewports] [--no-hide-overlays] [--figma <vars.json>] [--design-md <file>] [--code-connect <dir>] [--prefix <str>] [--storybook <url|index.json>] [--baseline <a.json> --current <b.json>] [--finding-baseline <baseline.json>] [--scope-new|--scope new] [--fail-on-new] [--allow-soft-skip] [--fail-on-soft-skip] [--fail-on-unanalysed] [--gate-vendored] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--max-file-size <bytes>] [--config <file>] [--cross-os-ratchet] [--ratchet-tolerance <n>] [--changed <baseRef>] [--changed-lines <git-ref>] [--axe <path>] [--executable-path <path>] [--theme-toggle <sel>] [--ds-css <path>] [--include-demos] [--rtl] [--scope <subdir>] [--sarif <file>] [--junit <file>] [--gitlab-codequality <file>] [--metrics <file>] [--wcag-summary <file.json|file.md>] [--html <report.html> [--preview-href <href>]] [--compact] [--json] [--github] [--report-unused-ignores] [--fail-on-unused-ignores] [--out <dir>] [--format markdown|json|sarif|dense] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--findings-ndjson <file>] [--max-findings-in-summary <n>] [--jobs <n|auto>] [--cache | --cache-dir <dir>] [--self-test] [--help]\n" +
+      "Usage: node skill/scripts/audit-pipeline.mjs <target> [--url <url>] [--routes /,/about] [--cdp <port|url>] [--target <match>] [--browser chromium|firefox|webkit] [--brand <DESIGN.md>] [--mask <selectors>] [--lighthouse] [--zero-js] [--focus-aaa] [--reflow-400] [--max-accent-area 0.10] [--target-timeout <seconds>] [--annotate-failures] [--inline-screenshots] [--extended-viewports] [--no-hide-overlays] [--figma <vars.json>] [--design-md <file>] [--code-connect <dir>] [--prefix <str>] [--storybook <url|index.json>] [--baseline <a.json> --current <b.json>] [--finding-baseline <baseline.json>] [--scope-new|--scope new] [--fail-on-new] [--allow-soft-skip] [--fail-on-soft-skip] [--fail-on-unanalysed | --no-fail-on-unanalysed] [--gate-vendored] [--profile wcag22-aa|wcag21-aa|design-system|strict] [--rule-set <version>] [--max-file-size <bytes>] [--config <file>] [--cross-os-ratchet] [--ratchet-tolerance <n>] [--changed <baseRef>] [--changed-lines <git-ref>] [--axe <path>] [--executable-path <path>] [--theme-toggle <sel>] [--ds-css <path>] [--include-demos] [--rtl] [--scope <subdir>] [--sarif <file>] [--junit <file>] [--gitlab-codequality <file>] [--metrics <file>] [--wcag-summary <file.json|file.md>] [--html <report.html> [--preview-href <href>]] [--compact] [--json] [--github] [--report-unused-ignores] [--fail-on-unused-ignores] [--out <dir>] [--format markdown|json|sarif|dense] [--fail-on floor|reflex|finish|none] [--sarif-max-results <n>] [--findings-ndjson <file>] [--max-findings-in-summary <n>] [--jobs <n|auto>] [--cache | --cache-dir <dir>] [--self-test] [--help]\n" +
         "--findings-ndjson writes every finding, one JSON object per line. JSON summaries (--json, --out) list the first 1000 findings (Floor first) and add `truncated: {total, included}` beyond that; --max-findings-in-summary <n> moves the cap, 0 disables it.\n" +
-        "--changed-lines <git-ref> gates only findings on lines added or modified since the merge base of <git-ref> and HEAD (working tree and untracked files included); other findings stay in every output as scope \"pre-existing\" and do not fail the run.\n" +
+        "--changed-lines <git-ref> gates only findings that the changes since the merge base of <git-ref> and HEAD touch or cause, deletions included (working tree and untracked files included); findings the merge base had too stay in every output as scope \"pre-existing\" and do not fail the run.\n" +
         "--jobs <n|auto> scans files in n worker threads (auto = one per 200 files, at most 4 and at most cores - 1; default 1); findings are identical to the sequential run.\n" +
         EXIT_CODES_HELP + " (--fail-on-new, --fail-on-soft-skip, --fail-on-unanalysed and --fail-on-unused-ignores add their own exit-1 conditions; default --fail-on floor)"
     ));
@@ -2621,6 +2816,7 @@ function main() {
     ["mask", "--mask"],
     ["browser", "--browser"],
     ["max-accent-area", "--max-accent-area"],
+    ["target-timeout", "--target-timeout"],
     ["sarif", "--sarif"],
     ["junit", "--junit"],
     ["gitlab-codequality", "--gitlab-codequality"],
@@ -2674,6 +2870,7 @@ function main() {
 
   let cliConfig = null;
   let cliWaivers = null;
+  const cliUnanalysed = values["fail-on-unanalysed"] ? true : values["no-fail-on-unanalysed"] ? false : undefined;
   try {
     const cliTargetAbs = resolve(positionals[0] || ".");
     const cfgLookupDir =
@@ -2681,29 +2878,13 @@ function main() {
         ? resolveScopedDir(cliTargetAbs, values.scope).scopedDir
         : cliTargetAbs;
     cliConfig = loadEffectiveConfig(cfgLookupDir, { configPath: values.config, fallbackDir: cliTargetAbs });
+    noticeUnknownConfigIds(cliConfig);
     syncCustomRules(cliConfig ?? null);
     const waiverCustomRules = collectWaiverCustomRules([cfgLookupDir, cliTargetAbs], cliConfig?.customRules);
     const cliWaiverOpts = waiverCustomRules.length > 0 ? { customRules: waiverCustomRules } : {};
     cliWaivers = loadWaivers(cfgLookupDir, cliWaiverOpts) || (cfgLookupDir !== cliTargetAbs ? loadWaivers(cliTargetAbs, cliWaiverOpts) : null);
-    if (cliConfig?.locked.includes("profile") && values.profile && values.profile !== cliConfig.profile) {
-      throw new Error(`--profile ${values.profile} conflicts with "profile": "${cliConfig.profile ?? "unset"}", locked by ${cliConfig.path}`);
-    }
-    if (cliConfig?.locked.includes("ruleSet") && values["rule-set"] !== undefined) {
-      const reqRs = parseRuleSet(values["rule-set"])?.join(".");
-      const cfgRs = cliConfig.ruleSet !== undefined && cliConfig.ruleSet !== null ? parseRuleSet(cliConfig.ruleSet)?.join(".") : null;
-      if (reqRs && reqRs !== cfgRs) {
-        throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cliConfig.path}`);
-      }
-    }
-    if (cliConfig?.locked.includes("maxFileSize") && cliMaxFileBytes !== undefined && cliMaxFileBytes !== cliConfig.maxFileSize) {
-      throw new Error(`--max-file-size ${cliMaxFileBytes} conflicts with "maxFileSize": ${cliConfig.maxFileSize ?? "unset"}, locked by ${cliConfig.path}`);
-    }
-    if (cliConfig?.locked.includes("failOnUnanalysed") && values["fail-on-unanalysed"] && !cliConfig.failOnUnanalysed) {
-      throw new Error(`--fail-on-unanalysed conflicts with "failOnUnanalysed": false, locked by ${cliConfig.path}`);
-    }
-    if (cliConfig?.locked.includes("gateVendored") && values["gate-vendored"] && !cliConfig.gateVendored) {
-      throw new Error(`--gate-vendored conflicts with "gateVendored": false, locked by ${cliConfig.path}`);
-    }
+    if (values["fail-on-unanalysed"] && values["no-fail-on-unanalysed"]) throw new Error("--fail-on-unanalysed and --no-fail-on-unanalysed are opposites: pass one of them.");
+    assertFlagsRespectLocks(cliConfig, { profile: values.profile, ruleSet: values["rule-set"], maxFileSize: cliMaxFileBytes, failOnUnanalysed: cliUnanalysed, gateVendored: values["gate-vendored"] || undefined }, "cli");
   } catch (err) {
     console.error(`Error: ${safeErr(err)}`);
     process.exit(2);
@@ -2746,6 +2927,7 @@ function main() {
     focusAaa: values["focus-aaa"],
     reflow400: values["reflow-400"],
     maxAccentArea: values["max-accent-area"] !== undefined ? Number(values["max-accent-area"]) : undefined,
+    targetTimeout: values["target-timeout"],
     annotateFailures: values["annotate-failures"],
     inlineScreenshots: values["inline-screenshots"],
     dsCss: values["ds-css"],
@@ -2767,7 +2949,7 @@ function main() {
     findingBaselinePath: values["finding-baseline"],
     failOnNew: values["fail-on-new"],
     failOnSoftSkip: values["fail-on-soft-skip"],
-    failOnUnanalysed: values["fail-on-unanalysed"] ? true : undefined,
+    failOnUnanalysed: cliUnanalysed,
     gateVendored: values["gate-vendored"] ? true : undefined,
     failOn,
     sarifMaxResults,
@@ -2789,24 +2971,26 @@ function main() {
   });
 
   if (format === "sarif") {
-    const sarifDoc = formatSarif(summary.ciFindings || [], { toolVersion: CI_REPORT_VERSION, repoRoot: summary.target, maxResults: sarifMaxResults });
+    const sarifDoc = formatSarif(summary.ciFindings || [], { toolVersion: CI_REPORT_VERSION, repoRoot: summary.target, maxResults: sarifMaxResults, notices: gateNotices(summary.ciVerdict, { files: summary.files, unanalysedTargets: summary.runtime?.unanalysedTargets }), exitCode: summary.ciVerdict?.exitCode });
     process.stdout.write(JSON.stringify(sarifDoc, null, 2) + "\n");
   } else if (format === "dense") {
-    process.stdout.write(formatDenseOutput(summary, { repoRoot: summary.target }));
+    process.stdout.write(formatDenseOutput(summary, { repoRoot: summary.target, notices: gateNotices(summary.ciVerdict, { files: summary.files, unanalysedTargets: summary.runtime?.unanalysedTargets }) }));
   } else if (format === "json") {
     // A6: no machine path in the JSON document — the target is given from the git root ("." outside a checkout).
     const portable = portableTargetPath(summary.target);
     process.stdout.write(JSON.stringify({ ...capSummaryFindings(summary, maxFindingsInSummary), target: portable, tokens: summary.tokens ? { ...summary.tokens, target: portableTargetPath(summary.tokens.target) } : summary.tokens }, null, 2) + "\n");
   } else if (values.github) {
+    // The reasons first: GitHub shows a limited number of annotations per step.
+    const notices = formatGithubNotices(summary.ciVerdict, { files: summary.files, unanalysedTargets: summary.runtime?.unanalysedTargets, mode: unanalysedModeOf(summary) });
     const ann = formatGithubAnnotations(summary.ciFindings || [], { repoRoot: summary.target });
-    if (ann) process.stdout.write(ann + "\n");
+    if (notices || ann) process.stdout.write([notices, ann].filter(Boolean).join("\n") + "\n");
   } else if (values.compact) {
     process.stdout.write(renderCheckSummary(summary));
   } else {
     process.stdout.write(renderAuditMarkdown(summary));
   }
   // Exit contract: 0 pass, 1 gate findings, 3 analysis incomplete (ciVerdict carries the distinction).
-  return exitAfterStdoutFlush(summary.passed ? 0 : summary.ciVerdict?.exitCode || 1);
+  return exitAfterStdoutFlush(summary.ciVerdict.exitCode);
 }
 
 function exitOnCliError(err) {

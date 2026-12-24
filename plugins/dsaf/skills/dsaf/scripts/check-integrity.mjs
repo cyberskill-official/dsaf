@@ -5,8 +5,9 @@
  * Preview Shell attributes, zero contamination in `skill/`, and all CLI self-tests.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -33,15 +34,26 @@ const REQUIRED_FILES = [
   "scripts/version.mjs",
   "scripts/ds-manifest.mjs",
   "scripts/rule-metadata.mjs",
+  "scripts/legacy-rules.mjs",
   "scripts/config.mjs",
   "scripts/waivers.mjs",
   "scripts/report-formats.mjs",
   "scripts/worker-pool.mjs",
   "scripts/term-safe.mjs",
   "scripts/changed-lines.mjs",
+  "scripts/lib/config-files.mjs",
   "scripts/lib/fs-safe.mjs",
   "scripts/lib/tailwind-core.mjs",
   "scripts/lib/css-core.mjs",
+  "scripts/lib/bundle-module.mjs",
+  "scripts/lib/discipline-checker.mjs",
+  "scripts/lib/source-lexer.mjs",
+  "scripts/lib/color-kit.mjs",
+  "scripts/lib/default-exclusions.mjs",
+  "scripts/lib/parent-watch.mjs",
+  "scripts/lib/base-view.mjs",
+  "scripts/lib/added-findings.mjs",
+  "scripts/lib/finding-identity.mjs",
   "scripts/index.mjs",
   "scripts/index.d.ts",
   "scripts/rule-api.mjs",
@@ -193,7 +205,23 @@ function checkLinks(mdFiles) {
   return errors;
 }
 
-function main() {
+/** Runs one script's --self-test in its own process; resolves with its exit status, output and wall time. */
+function runSuite(script) {
+  return new Promise((done) => {
+    const started = performance.now();
+    // A section filter left in the environment (sections-selftest.mjs) must not make the integrity gate run a part.
+    const { DSAF_SELFTEST_FILTER: _filter, ...env } = process.env;
+    const child = spawn(process.execPath, [join(SCRIPT_DIR, script), "--self-test"], { stdio: ["ignore", "pipe", "pipe"], env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (d) => (stdout += d));
+    child.stderr.setEncoding("utf8").on("data", (d) => (stderr += d));
+    child.on("error", (err) => done({ script, status: null, stdout, stderr: stderr + safeErr(err), ms: performance.now() - started }));
+    child.on("close", (status, signal) => done({ script, status: signal ?? status, stdout, stderr, ms: performance.now() - started }));
+  });
+}
+
+async function main() {
   const argv = process.argv.slice(2);
   let values;
   let positionals;
@@ -203,6 +231,7 @@ function main() {
       allowPositionals: true,
       options: {
         json: { type: "boolean", default: false },
+        jobs: { type: "string" },
         help: { type: "boolean", short: "h", default: false },
       },
     }));
@@ -210,12 +239,16 @@ function main() {
     emitErrorJsonAndExit(2, safeErr(err), argv);
   }
   if (values.help) {
-    console.log(cliUsage("Usage: node skill/scripts/check-integrity.mjs [--json] [--help]"));
+    console.log(cliUsage("Usage: node skill/scripts/check-integrity.mjs [--json] [--jobs <n>] [--help]\n  --jobs <n>  Self-test suites run at the same time (default: 4, fewer on a machine with fewer cores)"));
     process.exit(0);
   }
   if (positionals.length > 0) {
     emitErrorJsonAndExit(2, `unexpected argument '${escCtl(positionals[0])}'.`, argv);
   }
+  if (values.jobs !== undefined && !/^[1-9][0-9]?$/.test(values.jobs)) {
+    emitErrorJsonAndExit(2, "--jobs must be an integer from 1 to 99.", argv);
+  }
+  const jobs = values.jobs ? Number(values.jobs) : Math.max(1, Math.min(4, availableParallelism()));
   if (values.json) {
     // --json: progress lines become `steps`, the first error becomes `error`, and one dsaf-integrity/1 document is printed at exit.
     // Errors still go to stderr as text; usage errors (exit 2) get the dsaf-error/1 envelope from ci-report.mjs instead.
@@ -323,7 +356,7 @@ function main() {
   }
 
   console.log("==> [4/4] Running deterministic CLI --self-test suites...");
-  for (const script of [
+  const suites = [
     "command-manifest.mjs",
     "ds-manifest.mjs",
     "config.mjs",
@@ -359,20 +392,31 @@ function main() {
     "setup.mjs",
     "update-check.mjs",
     "update.mjs",
-  ]) {
-    if (missingSuites.has(script)) {
-      selfTestsSkipped.push(script);
-      continue;
-    }
-    const res = spawnSync(process.execPath, [join(SCRIPT_DIR, script), "--self-test"], { encoding: "utf8" });
-    if (!values.json) process.stdout.write(res.stdout || "");
-    process.stderr.write(res.stderr || "");
-    selfTests.push({ script, passed: res.status === 0 });
-    if (res.status !== 0) {
-      console.error(`ERROR: ${script} --self-test failed with exit ${res.status}`);
-      process.exit(1);
-    }
-  }
+  ];
+  selfTestsSkipped.push(...suites.filter((script) => missingSuites.has(script)));
+  // The slowest suites start first so none of them is left running alone at the end; every suite runs even when one
+  // fails, so one run lists every failure.
+  const slowFirst = ["generate-guardrails.mjs", "ci-report.mjs", "audit-pipeline.mjs", "dsaf-hook.mjs", "audit-tokens.mjs", "fix-floor.mjs"];
+  const rank = (script) => (slowFirst.includes(script) ? slowFirst.indexOf(script) : slowFirst.length);
+  const queue = suites
+    .filter((script) => !missingSuites.has(script))
+    .sort((x, y) => rank(x) - rank(y));
+  const results = new Map();
+  await Promise.all(
+    Array.from({ length: jobs }, async () => {
+      for (let script = queue.shift(); script; script = queue.shift()) {
+        const res = await runSuite(script);
+        results.set(script, res);
+        if (!values.json) process.stdout.write(`${res.stdout}  ${script}: ${(res.ms / 1000).toFixed(1)}s\n`);
+        // --json keeps stdout for the one document, so what a failing suite printed goes to stderr with its error.
+        if (values.json && res.status !== 0) process.stderr.write(res.stdout);
+        process.stderr.write(res.stderr);
+        if (res.status !== 0) console.error(`ERROR: ${script} --self-test failed with exit ${res.status}`);
+      }
+    })
+  );
+  selfTests.push(...suites.filter((script) => results.has(script)).map((script) => ({ script, passed: results.get(script).status === 0, ms: Math.round(results.get(script).ms) })));
+  if (selfTests.some((t) => !t.passed)) process.exit(1);
 
   if (selfTestsSkipped.length > 0) {
     console.log(`Skipped the --self-test of ${selfTestsSkipped.length} scripts: their suites are not part of the published package (run them from a repository checkout).`);
@@ -412,4 +456,9 @@ function main() {
   console.log(`SKILL_INTEGRITY_ALL_PASSED (v${INTEGRITY_VERSION})`);
 }
 
-if (isDirectCliEntry(import.meta.url)) main();
+if (isDirectCliEntry(import.meta.url)) {
+  main().catch((err) => {
+    console.error(`ERROR: ${safeErr(err)}`);
+    process.exit(1);
+  });
+}

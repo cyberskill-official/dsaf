@@ -36,15 +36,9 @@ export default defineRule({
     const isJsx = /\.[cm]?[jt]sx?$/i.test(context.filePath || "");
     const deciders = []; // browsers act on the first valid refresh declaration per active document tree
     const guardChain = (node) => {
-      const out = [];
-      for (let cur = node; cur; cur = cur.parent) {
-        if (Array.isArray(cur.branchGuards)) {
-          for (let i = cur.branchGuards.length - 1; i >= 0; i--) out.push(cur.branchGuards[i]);
-        } else if (cur.branchGuard) {
-          out.push(cur.branchGuard);
-        }
-      }
-      return out;
+      const out = [...(node.templateGuards || [])];
+      for (let cur = node; cur; cur = cur.parent) out.push(...(cur.branchGuards || []), ...(cur.flowGuards || []), ...(cur.branchGuard ? [cur.branchGuard] : []));
+      return out.filter((g) => g.at !== undefined);
     };
     const rootOf = (node) => {
       let cur = node;
@@ -55,7 +49,7 @@ export default defineRule({
       const root = isJsx ? rootOf(node) : null;
       return deciders.some((prev) => {
         if (isJsx && prev.root !== root) return false;
-        return prev.guards.every((pg) => guards.some((cg) => cg.at === pg.at && cg.kind === pg.kind));
+        return prev.guards.every((pg) => guards.some((cg) => cg.at === pg.at && cg.arm === pg.arm));
       });
     };
     return {

@@ -1,8 +1,8 @@
 /** dsaf/a11y-heading-has-content: a heading must have text or an accessible name (WCAG 1.3.1, 2.4.6). */
 import { attrHasValue, attrIsTrue, attrValue, defineRule } from "../rule-api.mjs";
+import { isFilled } from "../lib/a11y-given.mjs";
 
-// Attributes that fill an element's content at runtime: framework raw-HTML / text bindings and a JSX `children` prop.
-const CONTENT_ATTR_RE = /^(?:dangerouslysetinnerhtml|innerhtml|innertext|textcontent|children|v-html|v-text|v-t|x-html|x-text|\[[^\]]+\])$/;
+const isGiven = (node) => isFilled(node, "part", "html", "text");
 // In plain HTML, Vue and Svelte templates, an `id`, `data-*` or htmx attribute marks an element that script fills in.
 const SCRIPT_TARGET_ATTR_RE = /^(?:id|data-[\w-]*|hx-[\w-]*)$/;
 // In any file, an element handle (JSX `ref`, Vue `ref`/`:ref`, Svelte `bind:this`) or `contenteditable` means content
@@ -17,14 +17,14 @@ function firstRole(node) {
   return v === null ? null : v.trim().toLowerCase().split(/\s+/)[0] || "";
 }
 
-/** True when a descendant can give the heading a name: a component, slot, named element, or image with alt text. */
+/** True when a descendant can give the heading a name: a spread, a named element, or an image with alt text. */
 function hasNamedDescendant(node, context) {
   const stack = [...(node.children || [])];
   while (stack.length > 0) {
     const ch = stack.pop();
     if ((ch.isNative && attrIsTrue(ch.byBase.get("aria-hidden"))) || ch.notRendered) continue;
-    if (!ch.isNative || ch.hasSpread || ch.tag === "slot") return true; // a component, fragment or spread can render text
-    if ([...ch.byBase.keys()].some((k) => CONTENT_ATTR_RE.test(k))) return true;
+    if (ch.hasSpread) return true;
+    if (isGiven(ch)) return true;
     if (attrHasValue(ch.byBase.get("aria-label")) || attrHasValue(ch.byBase.get("aria-labelledby")) || attrHasValue(ch.byBase.get("title"))) return true;
     if (ch.tag === "img" || (ch.tag === "input" && (attrValue(ch.byBase.get("type")) || "").toLowerCase() === "image")) {
       const role = firstRole(ch);
@@ -61,18 +61,18 @@ export default defineRule({
     const markupTemplate = /\.(?:html?|vue|svelte|astro)$/i.test(context.filePath || "");
     return {
       element(node) {
-        if (!node.isNative || node.hasSpread || node.notRendered || node.hasHiddenAncestor) return;
+        if (!node.isNative || node.hasSpread || node.notRendered || node.isHidden) return;
         const role = firstRole(node);
         if (role === null) return;
         const isHeadingTag = /^h[1-6]$/.test(node.tag);
         if (!(isHeadingTag ? role === "" || role === "heading" : role === "heading")) return;
         const { byBase } = node;
-        if (attrIsTrue(byBase.get("aria-hidden")) || byBase.get("aria-hidden")?.isDynamic) return;
+        if (byBase.get("aria-hidden")?.isDynamic) return;
         if (attrHasValue(byBase.get("aria-label")) || attrHasValue(byBase.get("aria-labelledby")) || attrHasValue(byBase.get("title"))) return;
         const names = [...byBase.keys()];
-        if (names.some((k) => CONTENT_ATTR_RE.test(k) || RUNTIME_FILLED_ATTR_RE.test(k))) return;
+        if (isGiven(node) || names.some((k) => RUNTIME_FILLED_ATTR_RE.test(k))) return;
         if (markupTemplate && names.some((k) => SCRIPT_TARGET_ATTR_RE.test(k))) return;
-        if (context.hasTextContent(node) || hasNamedDescendant(node, context)) return;
+        if (context.hasTextContent(node) || context.hasOpenContent(node) || hasNamedDescendant(node, context)) return;
         const label = isHeadingTag ? `<${node.tag}>` : `<${node.tag} role="heading">`;
         context.report({ node, message: `Heading \`${label}\` is empty; give it text or remove it.` });
       },

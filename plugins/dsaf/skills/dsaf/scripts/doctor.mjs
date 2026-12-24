@@ -17,15 +17,16 @@
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { computeFileReceipt, verifyReceiptMap } from "./audit-diff.mjs";
 import { probeRuntimeDeps } from "./audit-runtime.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
 import { auditDesignMd } from "./audit-design-md.mjs";
-import { applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
+import { noticeUnknownConfigIds, applyCentralWaivers, applyFileKindDemotion, applyGateProfile, applyVendoredDemotion, assertFlagsRespectLocks, assertGateProfile, assertWritableOutputFile, collectWaiverCustomRules, DEFAULT_GATE_PROFILE, errorExitCode, exitAfterStdoutFlush, isDirectCliEntry, loadWaivers, parseRuleSet, writeValidatedOutputFile } from "./ci-report.mjs";
 import { applyConfigRules, ignoreMatcher, loadEffectiveConfig } from "./config.mjs";
 import { describeCustomRules, syncCustomRules } from "./custom-rules.mjs";
-import { checkTarget, decodeSourceBytes, discoverExternalDsCss, matchDsafHookPkgTargets, walkParsedDsafHookCommands } from "./dsaf-hook.mjs";
+import { checkTarget, CODEX_TRUST_NOTE, decodeSourceBytes, discoverExternalDsCss, keptHookCommand, readDsafHooks } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { findStaleMcpConfigs } from "./mcp-server.mjs";
 import { collectMcpTargets, splitYamlDocumentLines, stripYamlComments } from "./update.mjs";
@@ -33,33 +34,11 @@ import { checkLatestVersion, compareSemver, readCachedUpdate } from "./update-ch
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { cliUsage } from "./command-manifest.mjs";
 import { DSAF_VERSION } from "./version.mjs";
+import { defaultExclusions } from "./lib/default-exclusions.mjs";
+import { clientFile, HOOK_FILES } from "./lib/config-files.mjs";
+import { canonPathSimple, slashPath } from "./lib/fs-safe.mjs";
 
 export const DOCTOR_VERSION = DSAF_VERSION;
-
-const SKIP_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  "storybook-static",
-  "_audit",
-  "_vendor",
-  "_site",
-  "src-tauri",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  ".turbo",
-  ".vite",
-  "coverage",
-  "playwright-report",
-  "test-results",
-  "audit-output",
-  "dsaf-audit-output",
-  "draft",
-  "__pycache__",
-  ".venv",
-]);
 
 const AUTH_OR_TEST_TOKEN_RE = /(?:^|[._-])(?:auth|csrf|jwt|oauth|session|refresh|access|api|secret|bearer|test|mock|fixture)(?:$|[._-])/i;
 
@@ -74,7 +53,6 @@ function isTokenFileRel(rel, isTokenRootDir = false) {
       /(^|\/)(?:design[-_]?)?(?:tokens?|variables)(?:[._-][^/]*)?\.(?:css|scss|json)$/i.test(rel) ||
       /(^|\/)(?:tokens|design-tokens)\/(?:.+\/)?[^/]+\.(?:css|scss|json)$/i.test(rel) ||
       (isTokenRootDir && /\.(?:css|scss|json)$/i.test(rel))) &&
-    !/(^|\/)(?:tests?|fixtures|__fixtures__|_audit|storybook-static)\//i.test(rel) &&
     !/(?:^|\/)(?:package|tsconfig[^/]*|.*schema.*|meta)\.json$/i.test(rel)
   );
 }
@@ -136,6 +114,7 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
   const isWithinRoot = withinRootFn(rootReal);
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   const seenDirs = new Set([ciFs ? rootReal.toLowerCase() : rootReal]);
+  const isExcluded = defaultExclusions(root); // what `dsaf tokens` leaves out is not a token file here either
   const queue = [root];
   let visitedDirs = 0;
   let qi = 0;
@@ -150,7 +129,6 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
     }
     for (const e of entries) {
       if (matches.length >= maxMatches) break;
-      if (SKIP_DIRS.has(e.name)) continue;
       const full = join(dir, e.name);
       let isDir = e.isDirectory();
       let isFile = e.isFile();
@@ -169,33 +147,11 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
           continue;
         }
       }
-      if (isDir && e.name.startsWith(".") && ![".claude", ".cursor", ".codex", ".github", ".dsaf-guardrails"].includes(e.name)) {
-        continue;
-      }
-      const rel = relative(root, full).replace(/\\/g, "/");
-      if (/(^|\/)(?:ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)\//i.test(rel)) continue;
+      const rel = slashPath(relative(root, full));
+      if (isExcluded(rel, isDir)) continue;
       if (symTargetReal) {
-        const realRel = relative(rootReal, symTargetReal).replace(/\\/g, "/");
-        const segs = realRel.split("/").filter(Boolean);
-        const dirSegs = isDir ? segs : segs.slice(0, -1);
-        if (
-          dirSegs.some(
-            (seg) =>
-              SKIP_DIRS.has(seg) ||
-              (seg.startsWith(".") && !seg.startsWith("..") && ![".claude", ".cursor", ".codex", ".github", ".dsaf-guardrails"].includes(seg))
-          )
-        ) {
-          continue;
-        }
-        const checkRelPath = isDir ? realRel : dirSegs.join("/");
-        if (
-          checkRelPath &&
-          /(^|\/)(?:tests?|fixtures|__fixtures__|_audit|_vendor|storybook-static|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)(?:\/|$)/i.test(
-            checkRelPath
-          )
-        ) {
-          continue;
-        }
+        const realRel = slashPath(relative(rootReal, symTargetReal));
+        if (isExcluded(realRel, isDir)) continue;
       }
       if (isDir) {
         const realKey = ciFs ? (dirReal || safeRealpath(full)).toLowerCase() : (dirReal || safeRealpath(full));
@@ -247,10 +203,10 @@ function resolveDoctorScope(root, rawScope) {
   if (!relScope) {
     return { cleanScope: "", scopedRoot: root };
   }
-  const canonicalRel = relative(realRoot, realScoped).replace(/\\/g, "/");
+  const canonicalRel = slashPath(relative(realRoot, realScoped));
   const cleanScope =
     canonicalRel === ".." || canonicalRel.startsWith("../") || isAbsolute(canonicalRel)
-      ? relScope.replace(/\\/g, "/")
+      ? slashPath(relScope)
       : canonicalRel;
   if (!cleanScope) {
     return { cleanScope: "", scopedRoot: root };
@@ -400,18 +356,18 @@ function validateReceiptParent(root, rootReal, absFilePath, isWithinRoot) {
     if (check.exists) {
       if (!check.valid) return check.reason || "Invalid parent directory.";
       if (!check.isDir) {
-        const rawRel = relative(absRoot, cur).replace(/\\/g, "/");
+        const rawRel = slashPath(relative(absRoot, cur));
         let parentDisplay = rawRel;
         if (rawRel === ".." || rawRel.startsWith("../") || isAbsolute(rawRel)) {
           const curReal = safeRealpath(cur);
-          const realRel = relative(rootReal, curReal).replace(/\\/g, "/");
+          const realRel = slashPath(relative(rootReal, curReal));
           if (realRel === "" || (realRel !== ".." && !realRel.startsWith("../") && !isAbsolute(realRel))) {
             parentDisplay = realRel;
           } else if (ciFs) {
-            const ciRel = relative(rootReal.toLowerCase(), curReal.toLowerCase()).replace(/\\/g, "/");
+            const ciRel = slashPath(relative(rootReal.toLowerCase(), curReal.toLowerCase()));
             if (ciRel === "" || (ciRel !== ".." && !ciRel.startsWith("../") && !isAbsolute(ciRel))) {
               const rootPref = rootReal.endsWith(sep) ? rootReal : rootReal + sep;
-              parentDisplay = curReal.length >= rootPref.length ? curReal.slice(rootPref.length).replace(/\\/g, "/") : "";
+              parentDisplay = curReal.length >= rootPref.length ? slashPath(curReal.slice(rootPref.length)) : "";
             }
           }
         }
@@ -443,9 +399,9 @@ function collectReceiptCandidates(root, rootReal, scopedRoot, cleanScope, option
     candidates.push(entry);
   };
   const displayRelFor = (absPath, canonPath, fallbackName) => {
-    const rawRel = relative(root, absPath).replace(/\\/g, "/");
+    const rawRel = slashPath(relative(root, absPath));
     if (rawRel && rawRel !== ".." && !rawRel.startsWith("../") && !isAbsolute(rawRel)) return rawRel;
-    const realRel = relative(rootReal, canonPath).replace(/\\/g, "/");
+    const realRel = slashPath(relative(rootReal, canonPath));
     if (realRel && realRel !== ".." && !realRel.startsWith("../") && !isAbsolute(realRel)) return realRel;
     return rawRel || fallbackName;
   };
@@ -802,7 +758,7 @@ function isOddBackslashControlBoundary(text, idx) {
   return bs % 2 === 1;
 }
 
-function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl = true, isHookScript = false, isSingleToken = false) {
+function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl = true, isHookScript = false) {
   if (idx === 0) return true;
   const prev = text[idx - 1];
   const isCmdBoundaryChar = (ch) => /[\s"'`;|&<>()]/.test(ch);
@@ -816,11 +772,7 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl =
   }
 
   let rawSegs;
-  if (isSingleToken) {
-    const prefix = text.slice(0, idx);
-    rawSegs = prefix.split(/[/\\]+/).filter((s) => s.length > 0);
-    if (rawSegs.length === 0 || rawSegs.length > 64) return false;
-  } else {
+  {
     let tokEnd = idx;
     while (tokEnd < text.length && /[A-Za-z0-9_.-]/.test(text[tokEnd])) tokEnd++;
     let closeQuote = null;
@@ -1174,79 +1126,6 @@ function hasValidDsafCommandPrefix(text, idx, isPkgSpec, allowBackslashControl =
     return trimmed.length === 1 && parentLow === "dsaf";
   }
   return false;
-}
-
-const HOOK_DANGEROUS_OBJ_KEYS = new Set(["__proto__", "prototype", "constructor"]);
-const DOCTOR_HOOK_PKG_RUNNERS = new Set([
-  "npx", "pnpx", "bunx", "npm", "pnpm", "yarn", "bun", "deno", "corepack",
-  "dlx", "volta", "mise", "asdf", "fnm", "nvm", "command", "exec", "nohup",
-  "nice", "time", "sudo", "doas", "dotenv", "dotenvx", "direnv",
-]);
-const DOCTOR_HOOK_SCRIPT_RUNNERS = new Set([
-  "node", "nodejs", "bun", "deno", "tsx", "npx", "npm", "pnpm", "yarn",
-  "pnpx", "bunx", "command", "exec", "nohup", "nice", "time",
-  "sudo", "doas", "dotenv", "dotenvx", "direnv",
-]);
-
-function extractHookCommandStrings(parsed) {
-  const cmds = [];
-  const seen = new Set();
-  const stack = [parsed];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node !== "object" || seen.has(node)) continue;
-    seen.add(node);
-    if (Array.isArray(node)) {
-      for (let i = node.length - 1; i >= 0; i--) {
-        if (node[i] && typeof node[i] === "object") stack.push(node[i]);
-      }
-      continue;
-    }
-    if (Object.hasOwn(node, "command") && typeof node.command === "string") {
-      cmds.push(node.command);
-    }
-    for (const [k, v] of Object.entries(node)) {
-      if (HOOK_DANGEROUS_OBJ_KEYS.has(k) || k === "command") continue;
-      if (v && typeof v === "object") stack.push(v);
-    }
-  }
-  return cmds;
-}
-
-function isValidDoctorHookCommand(command) {
-  if (typeof command !== "string" || !command.trim()) return false;
-  return walkParsedDsafHookCommands(command, (words, ci) => {
-    if (matchDsafHookPkgTargets(words, ci).length > 0) return true;
-    const headBase = words[ci].val.replace(/^.*[/\\]/, "").toLowerCase();
-    const isPkgRunner = DOCTOR_HOOK_PKG_RUNNERS.has(headBase);
-    for (let wi = ci; wi < words.length; wi++) {
-      const w = words[wi];
-      const next1 = words[wi + 1];
-      const next2 = words[wi + 2];
-      const hasHookArg =
-        (next1 && !next1.unquotedBackslash && next1.val === "hook") ||
-        (next1 && !next1.unquotedBackslash && next1.val === "--" && next2 && !next2.unquotedBackslash && next2.val === "hook");
-      const candidate = w.unquotedBackslash && (process.platform === "win32" || !w.raw.includes("/")) ? w.raw : w.val;
-      if (!candidate || /[\s\r\n]/.test(candidate)) continue;
-      const hookScriptM = /(?:^|[\\/])(dsaf-hook\.mjs)$/i.exec(candidate);
-      if (hookScriptM) {
-        if (
-          (wi === ci || DOCTOR_HOOK_SCRIPT_RUNNERS.has(headBase)) &&
-          hasValidDsafCommandPrefix(candidate, candidate.length - hookScriptM[1].length, false, false, true, true)
-        ) {
-          return true;
-        }
-        continue;
-      }
-      const binM = /(?:^|[\\/])(dsaf(?:\.(?:mjs|cjs|cmd|ps1|bat))?)$/i.exec(candidate);
-      if (binM && hasHookArg && (wi === ci || (DOCTOR_HOOK_SCRIPT_RUNNERS.has(headBase) && !(isPkgRunner && wi > ci && candidate === binM[1])))) {
-        if (hasValidDsafCommandPrefix(candidate, candidate.length - binM[1].length, false, false, false, true)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  });
 }
 
 function hasMatchingDsafCommand(text, cmdRe, allowBackslashControl = true) {
@@ -1694,12 +1573,21 @@ export function runDoctor(targetDir = ".", options = {}) {
   checks.push(tokCheck);
 
   // 3. Edit-time agent hook
-  // Claude Code also reads hooks from .claude/settings.local.json and the user-scope ~/.claude/settings.json.
-  const hookCandidates = [".claude/settings.json", ".claude/settings.local.json", ".cursor/hooks.json", ".codex/dsaf-hook.json", ".codex/hooks.json"].map(
-    (rel) => ({ label: rel, abs: join(root, rel), user: false })
-  );
+  // Claude Code also reads hooks from .claude/settings.local.json, and every client the ones of the user. No client reads
+  // .codex/dsaf-hook.json. `install`: the arguments of the `hook install` that writes the file.
+  const hookCandidates = [
+    { label: ".claude/settings.json", agent: "claude", install: "claude --dir ." },
+    { label: ".claude/settings.local.json", agent: "claude" },
+    { label: ".cursor/hooks.json", agent: "cursor", install: "cursor --dir ." },
+    { label: ".codex/hooks.json", agent: "codex", install: "codex --dir ." },
+    { label: ".codex/dsaf-hook.json", agent: null, install: "codex --dir ." },
+  ].map((c) => ({ ...c, abs: join(root, c.label), user: false }));
   if (typeof options.home === "string" && options.home.trim()) {
-    hookCandidates.push({ label: "~/.claude/settings.json", abs: join(resolve(options.home.trim()), ".claude", "settings.json"), user: true });
+    const home = resolve(options.home.trim());
+    for (const [agent, rel] of [...Object.entries(HOOK_FILES), [null, ".codex/dsaf-hook.json"]]) {
+      const { path: abs, label } = clientFile(home, rel);
+      if (!hookCandidates.some((c) => canonPathSimple(c.abs) === canonPathSimple(abs))) hookCandidates.push({ label: label === rel ? `~/${rel}` : label, agent, install: `${agent ?? "codex"} --dir ~`, abs, user: true });
+    }
   }
   const readUserHookFile = (p) => {
     try {
@@ -1711,25 +1599,44 @@ export function runDoctor(targetDir = ".", options = {}) {
     }
   };
   const installedHooks = [];
-  for (const { label: hc, abs, user } of hookCandidates) {
+  const badHooks = [];
+  const unread = [];
+  const clients = new Set(); // with a hook that works
+  for (const { label, agent, install, abs, user } of hookCandidates) {
+    const client = agent ?? "codex";
     if (!user && !isRegularFile(abs)) continue;
     try {
       const raw = user ? readUserHookFile(abs) : readBoundedUtf8(abs);
-      if (raw === null || !raw.trim()) continue;
-      const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-      const cmds = extractHookCommandStrings(parsed);
-      if (cmds.some((cmd) => isValidDoctorHookCommand(cmd))) {
-        installedHooks.push(hc);
+      const hooks = raw?.trim() ? readDsafHooks(JSON.parse(raw.replace(/^\uFEFF/, "")), agent, user ? null : root) : [];
+      const fixOf = (byInstall) => (byInstall && install ? `npx @cyberskill/dsaf hook install --agent ${install}` : `Correct the hook command in ${label}`);
+      if (hooks.some((h) => h.slot !== null && h.missing === null)) {
+        installedHooks.push(label);
+        clients.add(client);
+      }
+      for (const { command, slot, missing } of hooks) {
+        if (slot === null) {
+          unread.push({ client, why: `${label} holds a DSAF hook in a place where the client does not use it to check an edit`, fix: fixOf(true) });
+        } else if (missing !== null) {
+          const why = missing === command ? `in ${label} the command never gets to DSAF (${command})` : `${label} needs ${missing}${missing.startsWith("double quotes") ? " (the path that the variable holds has a space)" : ", which does not exist"}`;
+          badHooks.push({ why, fix: fixOf(!keptHookCommand(command, { dir: user ? null : root }).stuck) });
+        }
       }
     } catch {}
   }
+  badHooks.push(...unread.filter(({ client }) => !clients.has(client)));
   checks.push(
-    installedHooks.length > 0
+    badHooks.length > 0
+      ? {
+          id: "edit_time_hook",
+          status: "WARN",
+          detail: `Edit-time hook cannot run: ${[...new Set(badHooks.map((b) => b.why))].join("; ")}.${installedHooks.length > 0 ? ` Active in ${installedHooks.join(", ")}.` : ""}`,
+          fix: badHooks[0].fix,
+        }
+      : installedHooks.length > 0
       ? {
           id: "edit_time_hook",
           status: "OK",
-          detail: `Edit-time Floor hook active in ${installedHooks.join(", ")}.`,
+          detail: `Edit-time Floor hook active in ${installedHooks.join(", ")}.${clients.has("codex") ? ` ${CODEX_TRUST_NOTE}` : ""}`,
           fix: null,
         }
       : {
@@ -1740,12 +1647,14 @@ export function runDoctor(targetDir = ".", options = {}) {
         }
   );
 
-  // 3b. User-scope MCP entry that starts dsaf by path (`node <abs>/bin/dsaf.mjs mcp`, written by `dsaf setup`):
+  // 3b. MCP entry that starts dsaf by path (`node <abs>/bin/dsaf.mjs mcp`, written by `dsaf setup` in user scope):
   // reported only when such an entry exists; is the install it points at still there, and how old is it?
-  let pathMcp = [];
-  try {
-    if (options.home) pathMcp = collectMcpTargets({ absTarget: root, scope: "user", home: options.home }).filter((m) => m.launch === "path");
-  } catch {}
+  const pathMcp = [];
+  for (const scope of ["project", "user"]) {
+    try {
+      pathMcp.push(...collectMcpTargets({ absTarget: root, scope, home: options.home }).filter((m) => m.launch === "path"));
+    } catch {}
+  }
   if (pathMcp.length > 0) {
     const badMcp = pathMcp.filter((m) => m.status !== "up_to_date");
     checks.push({
@@ -1757,7 +1666,7 @@ export function runDoctor(targetDir = ".", options = {}) {
               .map((m) => `${m.displayPath} is ${m.status === "broken" ? `broken (no dsaf install at ${m.binPath})` : `outdated (starts v${m.installedVersion} at ${m.binPath})`}`)
               .join("; ")}.`
           : `MCP entry starts the installed dsaf by path in ${pathMcp.map((m) => m.displayPath).join(", ")}.`,
-      fix: badMcp.length === 0 ? null : badMcp.some((m) => m.status === "broken") ? "dsaf setup" : badMcp[0].fix,
+      fix: badMcp.length === 0 ? null : (badMcp.find((m) => m.status === "broken") || badMcp[0]).fix.replace(/^re-run `([^`]+)`$/, "$1"),
     });
   }
 
@@ -1851,6 +1760,7 @@ export function runDoctor(targetDir = ".", options = {}) {
           configPath: explicitConfigPath,
           fallbackDir: root,
         });
+  noticeUnknownConfigIds(cfg);
   syncCustomRules(cfg ?? null);
   let waivers = null;
   let waiversError = null;
@@ -1871,30 +1781,18 @@ export function runDoctor(targetDir = ".", options = {}) {
       waiversError = err instanceof Error ? safeErr(err) : escCtl(String(err));
       waivers = null;
       const failedWaiverAbs = typeof err?.waiverFile === "string" ? err.waiverFile : join(curWaiverDir, ".dsaf", "waivers.json");
-      waiversErrorPath = relative(root, failedWaiverAbs).replace(/\\/g, "/") || ".dsaf/waivers.json";
+      waiversErrorPath = slashPath(relative(root, failedWaiverAbs)) || ".dsaf/waivers.json";
     }
   }
   const reqProfile = options.profile ? assertGateProfile(String(options.profile)) : undefined;
   const reqRuleSet = options.ruleSet ? parseRuleSet(options.ruleSet) : null;
   const reqMaxFileBytes = options.maxFileBytes !== undefined && options.maxFileBytes !== null ? options.maxFileBytes : undefined;
-  if (cfg?.locked?.includes("profile") && reqProfile !== undefined && reqProfile !== cfg.profile) {
-    throw new Error(`--profile ${reqProfile} conflicts with "profile": "${cfg.profile ?? "unset"}", locked by ${cfg.path || "config"}`);
-  }
-  if (cfg?.locked?.includes("ruleSet") && reqRuleSet) {
-    const reqRs = reqRuleSet.join(".");
-    const cfgRs = cfg.ruleSet !== undefined && cfg.ruleSet !== null ? parseRuleSet(cfg.ruleSet)?.join(".") : null;
-    if (reqRs !== cfgRs) {
-      throw new Error(`--rule-set ${reqRs} conflicts with "ruleSet": "${cfgRs ?? "unset"}", locked by ${cfg.path || "config"}`);
-    }
-  }
-  if (cfg?.locked?.includes("maxFileSize") && reqMaxFileBytes !== undefined && reqMaxFileBytes !== cfg.maxFileSize) {
-    throw new Error(`--max-file-size ${reqMaxFileBytes} conflicts with "maxFileSize": ${cfg.maxFileSize ?? "unset"}, locked by ${cfg.path || "config"}`);
-  }
+  assertFlagsRespectLocks(cfg, { profile: reqProfile, ruleSet: reqRuleSet, maxFileSize: reqMaxFileBytes }, "cli");
   const profile = reqProfile || cfg?.profile || DEFAULT_GATE_PROFILE;
   const ruleSet = reqRuleSet || parseRuleSet(cfg?.ruleSet);
   const effMaxFileBytes = reqMaxFileBytes !== undefined ? reqMaxFileBytes : cfg?.maxFileSize;
   const isRootWaiverFile = (f) => {
-    const n = String(f || "").replace(/\\/g, "/");
+    const n = slashPath(String(f || ""));
     return n === ".dsaf/waivers.json" || n.endsWith("/.dsaf/waivers.json");
   };
   const rootCanon = canonicalizePathWithAncestor(root);
@@ -1902,16 +1800,16 @@ export function runDoctor(targetDir = ".", options = {}) {
   const relFromScoped = (f) => {
     if (isRootWaiverFile(f)) {
       const waiverAbs = canonicalizePathWithAncestor(resolve(waivers?.dir || root, ".dsaf/waivers.json"));
-      const rel = relative(rootCanon, waiverAbs).replace(/\\/g, "/");
-      const relCmp = ciRelFs ? relative(rootCanon.toLowerCase(), waiverAbs.toLowerCase()).replace(/\\/g, "/") : rel;
+      const rel = slashPath(relative(rootCanon, waiverAbs));
+      const relCmp = ciRelFs ? slashPath(relative(rootCanon.toLowerCase(), waiverAbs.toLowerCase())) : rel;
       if (!relCmp || relCmp === ".." || relCmp.startsWith("../") || isAbsolute(relCmp)) return ".dsaf/waivers.json";
       if (ciRelFs && (rel === ".." || rel.startsWith("../") || isAbsolute(rel))) {
         const rootPref = rootCanon.endsWith(sep) ? rootCanon : rootCanon + sep;
-        return (waiverAbs.length >= rootPref.length ? waiverAbs.slice(rootPref.length).replace(/\\/g, "/") : "") || ".dsaf/waivers.json";
+        return (waiverAbs.length >= rootPref.length ? slashPath(waiverAbs.slice(rootPref.length)) : "") || ".dsaf/waivers.json";
       }
       return rel || ".dsaf/waivers.json";
     }
-    return relative(root, resolve(scopedRoot, String(f || ""))).replace(/\\/g, "/") || ".";
+    return slashPath(relative(root, resolve(scopedRoot, String(f || "")))) || ".";
   };
   const hookRes = checkTarget(scopedRoot, {
     tier: "all",
@@ -1946,7 +1844,7 @@ export function runDoctor(targetDir = ".", options = {}) {
     const scopedCanon = canonicalizePathWithAncestor(scopedRoot);
     const keepTok = (item) => {
       if (isRootWaiverFile(item?.file)) return true;
-      const relFromCfg = relative(cfgDir, canonicalizePathWithAncestor(resolve(scopedCanon, String(item?.file || "")))).replace(/\\/g, "/");
+      const relFromCfg = slashPath(relative(cfgDir, canonicalizePathWithAncestor(resolve(scopedCanon, String(item?.file || "")))));
       return !(relFromCfg && relFromCfg !== ".." && !relFromCfg.startsWith("../") && !isAbsolute(relFromCfg) && isIgnoredTok(relFromCfg));
     };
     tokActive = tokActive.filter(keepTok);
@@ -1955,7 +1853,7 @@ export function runDoctor(targetDir = ".", options = {}) {
   }
   tokActive = tokActive.map((f) => ({ ...f, file: relFromScoped(f.file) }));
   if (profile !== "strict" || ruleSet) {
-    tokActive = applyGateProfile(tokActive, profile, { ruleSet });
+    tokActive = applyGateProfile(tokActive, profile, { ruleSet, config: cfg });
   }
   if (cfg) tokActive = applyConfigRules(tokActive, cfg);
   if (hookRes.vendoredFiles?.size > 0 && tokActive.length > 0) {
@@ -2259,7 +2157,7 @@ export function checkArtifactProvenance(rootAbs, isRegularFileFn = null, filterO
         return false;
       }
     });
-  const baseRel = filterOpts?.baseRel ? String(filterOpts.baseRel).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") : "";
+  const baseRel = filterOpts?.baseRel ? slashPath(String(filterOpts.baseRel)).replace(/^\/+|\/+$/g, "") : "";
   const isSafeSubRel = (p) => typeof p === "string" && p.length > 0 && !isAbsolute(p) && !p.split(/[\\/]/).includes("..");
   const withBase = (p) => (baseRel && isSafeSubRel(p) ? `${baseRel}/${p.replace(/^\.\//, "")}` : p);
   let checked = 0;
@@ -2455,7 +2353,7 @@ export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinR
         return false;
       }
     });
-  const baseRel = filterOpts?.baseRel ? String(filterOpts.baseRel).replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") : "";
+  const baseRel = filterOpts?.baseRel ? slashPath(String(filterOpts.baseRel)).replace(/^\/+|\/+$/g, "") : "";
   const withBase = (rel) => (baseRel ? `${baseRel}/${rel}` : rel);
   const manifestRel = ["_ds_manifest.json", ".dsaf/ds-manifest.json"].find(
     (rel) => isReg(join(rootAbs, rel)) && !filterOpts?.isIgnoredRel?.(withBase(rel))
@@ -2515,7 +2413,7 @@ export function checkManifestCoverage(rootAbs, isRegularFileFn = null, isWithinR
         if (/^index\./i.test(e.name)) continue;
         const full = join(dirAbs, e.name);
         if (isWithinRootFn && !isWithinRootFn(safeRealpath(full))) continue;
-        const relLocal = relative(rootAbs, full).replace(/\\/g, "/");
+        const relLocal = slashPath(relative(rootAbs, full));
         if (filterOpts?.isShippedExcluded?.(withBase(relLocal), relLocal)) continue;
         shipped.push(relLocal);
       }
@@ -2538,14 +2436,14 @@ function collectScopedIntegrity(root, scopedRoot, cleanScope, config, isRegularF
   const rootCanon = canonicalizePathWithAncestor(root);
   const isIgnoredRootRel = (relPath) => {
     if (!cfgIgnored || !relPath) return false;
-    const raw = String(relPath).replace(/\\/g, "/").replace(/^\.\//, "");
+    const raw = slashPath(String(relPath)).replace(/^\.\//, "");
     if (!raw || isAbsolute(raw) || raw.split(/[\\/]/).includes("..")) return false;
-    const relCfg = relative(cfgDir, canonicalizePathWithAncestor(resolve(rootCanon, raw))).replace(/\\/g, "/");
+    const relCfg = slashPath(relative(cfgDir, canonicalizePathWithAncestor(resolve(rootCanon, raw))));
     return Boolean(relCfg && relCfg !== ".." && !relCfg.startsWith("../") && !isAbsolute(relCfg) && cfgIgnored(relCfg));
   };
   const inScopeRel = (relPath) => {
     if (!cleanScope) return true;
-    const norm = String(relPath || "").replace(/\\/g, "/").replace(/^\.\//, "");
+    const norm = slashPath(String(relPath || "")).replace(/^\.\//, "");
     return norm === cleanScope || norm.startsWith(`${cleanScope}/`);
   };
   const filterReceiptList = (list) =>

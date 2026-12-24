@@ -8,7 +8,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { assertWritableOutputFile, errorExitCode, findGitRoot, isDirectCliEntry, writeValidatedOutputFile } from "./ci-report.mjs";
+import { assertWritableOutputFile, baselineRestText, errorExitCode, findGitRoot, isDirectCliEntry, verdictLabel, writeValidatedOutputFile } from "./ci-report.mjs";
 import { dsafGeneratorMetaTag } from "./config.mjs";
 import { escCtl, safeErr } from "./term-safe.mjs";
 import { decodeSourceBytes } from "./lib/fs-safe.mjs";
@@ -103,8 +103,8 @@ export function renderHtmlReport(summary, opts = {}) {
   const personas = (Array.isArray(s.personas?.items) ? s.personas.items : []).filter((p) => p && typeof p === "object" && !Array.isArray(p));
   const rawComp = d.tokenCompliancePct;
   const compliance = typeof rawComp === "number" && Number.isFinite(rawComp) ? rawComp : "N/A";
-  const statusLabel = s.passed ? "PASS" : s.runtime?.coverageStatus === "incomplete" ? "INCOMPLETE" : "FAIL";
-  const statusClass = s.passed ? "pill--pass" : "pill--fail";
+  const statusLabel = verdictLabel(s.ciVerdict, Boolean(s.passed));
+  const statusClass = !s.passed ? "pill--fail" : statusLabel === "PASS" ? "pill--pass" : "pill--warn";
   const regDiff = s.regressionDiff && typeof s.regressionDiff === "object" && !Array.isArray(s.regressionDiff) ? s.regressionDiff : null;
   const regBanner = regDiff
     ? (() => {
@@ -181,10 +181,10 @@ export function renderHtmlReport(summary, opts = {}) {
     ? `\n            <div class="metric-cell"><p class="metric-k">Visual-Impact PR Diff</p><p class="metric-v">${esc(dc.bucket)} (score ${esc(safeNum(dc.score))}) · ${esc((Array.isArray(dc.recommendedChecks) ? dc.recommendedChecks : []).join(", ") || "none")}</p></div>`
     : "";
   const baselineDiffBadge = fb
-    ? `<span class="pill ${safeNum(fb.newCount) === 0 ? "pill--pass" : "pill--warn"}">Baseline: ${esc(safeNum(fb.newCount))} new / ${esc(safeNum(fb.baselinedCount))} baselined</span>`
+    ? `<span class="pill ${safeNum(fb.newCount) === 0 ? "pill--pass" : "pill--warn"}">Baseline: ${esc(safeNum(fb.newCount))} new / ${esc(safeNum(fb.baselinedCount))} baselined${esc(baselineRestText(fb, " / "))}</span>`
     : "";
   const baselineDiffCells = fb
-    ? `\n            <div class="metric-cell"><p class="metric-k">Finding Baseline Diff</p><p class="metric-v">${esc(safeNum(fb.newCount))} new · ${esc(safeNum(fb.baselinedCount))} baselined · ${esc(safeNum(fb.resolvedCount))} resolved</p></div>`
+    ? `\n            <div class="metric-cell"><p class="metric-k">Finding Baseline Diff</p><p class="metric-v">${esc(safeNum(fb.newCount))} new · ${esc(safeNum(fb.baselinedCount))} baselined · ${esc(safeNum(fb.resolvedCount))} resolved${esc(baselineRestText(fb, " · "))}</p></div>`
     : "";
   const wave3Badge = `${adoptionBadge}${diffClassBadge}${baselineDiffBadge}`;
   const wave3Cells = `${adoptionCells}${diffClassCells}${baselineDiffCells}`;
@@ -945,6 +945,7 @@ function runCli() {
         title: { type: "string" },
         "inline-screenshots": { type: "boolean", default: false },
         "self-test": { type: "boolean", default: false },
+        filter: { type: "string" }, // with --self-test: the sections to run (sections-selftest.mjs reads it)
         help: { type: "boolean", short: "h", default: false },
       },
     }));

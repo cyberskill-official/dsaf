@@ -89,10 +89,10 @@ Generated repository configurations pin exact installed versions so updates occu
 
 | Generator command | File path | Written entry |
 |---|---|---|
-| `dsaf setup --scope project`, `dsaf mcp install --scope project` | `.mcp.json`, `.cursor/mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json` | `npx -y @cyberskill/dsaf@2026.12.15 mcp` |
-| `dsaf setup`, `dsaf mcp install` (`--scope user`) | Client configuration in home directory | `node <absolute-path>/bin/dsaf.mjs mcp` when installed globally or as a dev dependency (or `npx --prefix ~/.dsaf/npx -y @cyberskill/dsaf@2026.12.15 mcp` when invoked via `npx`). |
-| `dsaf setup --with-hook`, `dsaf hook install` | `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` | `npx -y @cyberskill/dsaf@2026.12.15 hook stdin` |
-| `dsaf setup --with-ci` | `.github/workflows/dsaf-gate.yml` | `uses: cyberskill-official/dsaf@v2026.12.15` |
+| `dsaf setup --scope project`, `dsaf mcp install --scope project` | `.mcp.json`, `.cursor/mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json` | `npx -y @cyberskill/dsaf@2026.12.16 mcp` |
+| `dsaf setup`, `dsaf mcp install` (`--scope user`) | Client configuration in home directory | `node <absolute-path>/bin/dsaf.mjs mcp` when installed globally or as a dev dependency (or `npx --prefix ~/.dsaf/npx -y @cyberskill/dsaf@2026.12.16 mcp` when invoked via `npx`). |
+| `dsaf setup --with-hook`, `dsaf hook install` | `.claude/settings.json`, `.cursor/hooks.json`, `.codex/hooks.json` | `npx -y @cyberskill/dsaf@2026.12.16 hook stdin` |
+| `dsaf setup --with-ci` | `.github/workflows/dsaf-gate.yml` | `uses: cyberskill-official/dsaf@v2026.12.16` |
 | `dsaf setup --with-auto-update` | `.github/workflows/dsaf-auto-update.yml` | Weekly `npx -y @cyberskill/dsaf@latest update . --all-agents --json` opening a pull request via `gh` (never modifies `.github/workflows/`). The step that runs the package has no token and runs no npm install scripts; only the push step gets `GH_TOKEN`. |
 
 - Generated workflows pin GitHub's own actions by commit and check out with `persist-credentials: false`.
@@ -129,7 +129,7 @@ Reports write exclusively to stdout or explicit output paths (`--sarif`, `--juni
 ## 6. Self-verifying offline behavior
 
 ```bash
-DSAF_OFFLINE=1 npx -y @cyberskill/dsaf@2026.12.15 update --check --json
+DSAF_OFFLINE=1 npx -y @cyberskill/dsaf@2026.12.16 update --check --json
 # Returns "reason": "offline_cache_miss" or "fromCache": true with zero outbound traffic
 ```
 

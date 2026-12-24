@@ -24,9 +24,14 @@ export function escCtl(value) {
   });
 }
 
-/** The message of a thrown value, safe to print on one line. */
+/**
+ * The message of a thrown value, safe to print on one line, or on the `lines` that DSAF gave the error, for text to copy. The line
+ * breaks of parseArgs() in Node become spaces.
+ */
 export function safeErr(err) {
-  return escCtl(err?.message ?? err);
+  if (Array.isArray(err?.lines)) return err.lines.map(escCtl).join("\n");
+  const message = err?.message ?? err;
+  return escCtl(/^ERR_PARSE_ARGS_/.test(err?.code) ? message.replaceAll("\n", " ") : message);
 }
 
 /** Like escCtl but keeps `\n` (and `\t`): for multi-line text the tool wrote itself, where only the embedded values are untrusted and were already escaped one by one. Prefer escCtl per value. */
@@ -45,6 +50,8 @@ function selfTest() {
   assert.equal(escCtl(null), "");
   assert.equal(escCtl(42), "42");
   assert.equal(safeErr(new Error("bad\r\n::add-mask::x")), "bad\\x0d\\x0a::add-mask::x");
+  assert.equal(safeErr(Object.assign(new Error("m"), { lines: ["a\n:", "[b]\u001b[0m"] })), "a\\x0a:\n[b]\\x1b[0m");
+  assert.equal(safeErr(Object.assign(new Error("a.\nb\u001b"), { code: "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" })), "a. b\\x1b");
   assert.equal(escCtlKeepNewlines("a\tb\nc\u001b[0m"), "a\tb\nc\\x1b[0m");
   console.log("TERM_SAFE_SELF_TEST_PASSED");
 }

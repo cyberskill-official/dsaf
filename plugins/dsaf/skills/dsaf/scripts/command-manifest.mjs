@@ -14,7 +14,7 @@ import { DSAF_VERSION } from "./version.mjs";
 
 export const MANIFEST_VERSION = DSAF_VERSION;
 
-function canonPathSimple(p) {
+export function canonPathSimple(p) {
   try {
     return realpathSync(p);
   } catch {
@@ -214,6 +214,7 @@ export const CHECK_VALUE_FLAGS = new Set([
   "--mask",
   "--browser",
   "--max-accent-area",
+  "--target-timeout",
   "--finding-baseline",
   "--ratchet-tolerance",
   "--changed",
@@ -234,8 +235,8 @@ export function wantsJsonError(argv = []) {
   return false;
 }
 
-export function emitErrorJsonAndExit(code, message, argv = []) {
-  const cleanMsg = String(message ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim() || "unknown error";
+export function emitErrorJsonAndExit(code, message, argv = [], { isMultiLine = false } = {}) {
+  const cleanMsg = String(message ?? "").replace(isMultiLine ? /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g : /[\u0000-\u001f\u007f-\u009f]/g, " ").trim() || "unknown error";
   console.error(`ERROR: ${cleanMsg}`);
   if (wantsJsonError(argv)) {
     const payload = {
@@ -292,6 +293,12 @@ const FORMAT_SCHEMA_PROP = {
   description: "Output format: 'json' (default) or 'dense' (lossless agent-compressed lines).",
 };
 
+const MAX_FINDINGS_SCHEMA_PROP = {
+  type: "integer",
+  minimum: 0,
+  description: "Longest list in the result (default 50, findings Floor first; 0 = no limit). Counts and the verdict always cover everything, and `truncated` names each list that was cut.",
+};
+
 export const MCP_TOOL_DEFINITIONS = [
   {
     name: "dsaf_recon",
@@ -320,6 +327,7 @@ export const MCP_TOOL_DEFINITIONS = [
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
         gateVendored: { type: "boolean", description: "Gate vendored/generated files like authored code." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -354,7 +362,7 @@ export const MCP_TOOL_DEFINITIONS = [
         tier: { type: "string", enum: ["floor", "reflex", "all"], description: "Severity gate tier ('floor', 'reflex', or 'all')." },
         dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
         failOn: { type: "string", enum: ["floor", "reflex", "finish", "none"], description: "Highest severity tier that fails the gate ('floor', 'reflex', 'finish', or 'none')." },
-        failOnUnanalysed: { type: "boolean", description: "Fail when zero files are analysed or any in-scope files are skipped." },
+        failOnUnanalysed: { type: "boolean", description: "true: fail when zero files are analysed or any in-scope file is skipped. false: never fail for unanalysed files. Unset: the config value, else fail only for supported files skipped for size or binary content." },
         gateVendored: { type: "boolean", description: "Gate findings in files that declare themselves vendored or generated (DO NOT EDIT, @generated, auto-generated marker, or config 'vendored' globs) like authored code. Default: they are reported at Finish and listed in files.vendored; a marker alone lowers Reflex findings only, its Floor findings move when the config lists the file under 'vendored' or sets 'trustVendoredMarkers'." },
         failOnUnusedIgnores: { type: "boolean", description: "Fail when unused dsaf-ignore annotations are present (implies reportUnusedIgnores)." },
         reportUnusedIgnores: { type: "boolean", description: "Report unused dsaf-ignore annotations." },
@@ -363,6 +371,7 @@ export const MCP_TOOL_DEFINITIONS = [
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
         changedLines: { type: "string", description: "Optional git ref (for example 'origin/main'). Only findings whose element or declaration was touched (lines added, modified or deleted) since the merge base of the ref and HEAD (working tree and untracked files included) gate; the others are reported with scope 'pre-existing'. Same rule as the CLI --changed-lines: non-empty, no leading '-', no whitespace." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -379,6 +388,7 @@ export const MCP_TOOL_DEFINITIONS = [
         runtime: { type: "string", description: "Optional audit-runtime --json report path." },
         codeConnect: { type: "string", description: "Optional Code Connect directory." },
         prefix: { type: "string", description: "Optional CSS variable prefix override." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["tokens"],
@@ -400,7 +410,7 @@ export const MCP_TOOL_DEFINITIONS = [
         ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
-        failOnUnanalysed: { type: "boolean", description: "Fail when zero files are analysed or any in-scope files are skipped." },
+        failOnUnanalysed: { type: "boolean", description: "true: fail when zero files are analysed or any in-scope file is skipped. false: never fail for unanalysed files. Unset: the config value, else fail only for supported files skipped for size or binary content." },
         gateVendored: { type: "boolean", description: "Gate findings in files that declare themselves vendored or generated (DO NOT EDIT, @generated, auto-generated marker, or config 'vendored' globs) like authored code. Default: they are reported at Finish and listed in files.vendored; a marker alone lowers Reflex findings only, its Floor findings move when the config lists the file under 'vendored' or sets 'trustVendoredMarkers'." },
         changedLines: { type: "string", description: "Optional git ref (for example 'origin/main'). Only findings whose element or declaration was touched (lines added, modified or deleted) since the merge base of the ref and HEAD (working tree and untracked files included) gate; the others are reported with scope 'pre-existing'. Same rule as the CLI --changed-lines: non-empty, no leading '-', no whitespace." },
         failOn: { type: "string", enum: ["floor", "reflex", "finish", "none"], description: "Highest blocking tier." },
@@ -413,6 +423,7 @@ export const MCP_TOOL_DEFINITIONS = [
         scopeNew: { type: "boolean", description: "Gate only new findings vs baseline." },
         failOnNew: { type: "boolean", description: "Fail on new/moved findings vs baseline." },
         jobs: { type: ["integer", "string"], description: "Worker threads (>=1 or 'auto')." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -425,16 +436,18 @@ export const MCP_TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         target: { type: "string", description: "Target directory or file path." },
-        rule: { type: "array", items: { type: "string" }, description: "Optional Floor rule identifier filter." },
+        rule: { type: "array", items: { type: "string" }, description: "Plan only these rules. Hardcoded colors are replaced with their token only when [\"hardcoded-color\"] or [\"named-color\"] is given; without it they are listed in manualSkipped with the token to write." },
         maxFiles: { type: "integer", minimum: 1, description: "Optional maximum files budget." },
         ignoreProtected: { type: "boolean", description: "Include protectedFiles in preview." },
-        allowNear: { type: "boolean", description: "Also plan near token matches for hardcoded colors (like `dsaf fix --allow-near`); they change the rendered color slightly. Default false: near matches are listed in manualSkipped." },
+        allowNear: { type: "boolean", description: "With rule [\"hardcoded-color\"], also plan near token matches (like `dsaf fix --allow-near`); they change the rendered color slightly. Default false: near matches are listed in manualSkipped." },
+        lang: { type: "string", description: "BCP 47 language of the pages, such as en or pt-BR (like `dsaf fix --lang`): plans a missing <html lang>. Without it that finding is listed in manualSkipped." },
         dsCss: { type: "array", items: { type: "string" }, description: "Optional external design system stylesheet paths." },
         profile: { type: "string", enum: ["wcag22-aa", "wcag21-aa", "design-system", "strict"], description: "Gate profile." },
         ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
         gateVendored: { type: "boolean", description: "Include vendored/generated files." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -464,6 +477,7 @@ export const MCP_TOOL_DEFINITIONS = [
         target: { type: "string", description: "Path to DESIGN.md file or workspace directory containing DESIGN.md." },
         rootDir: { type: "string", description: "Optional workspace root directory for path containment and relative reporting." },
         specOnly: { type: "boolean", description: "Skip DSAF extension checks beyond the DESIGN.md spec (dsaf/design-md-incomplete notes); same as --spec-only." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -482,6 +496,7 @@ export const MCP_TOOL_DEFINITIONS = [
         ruleSet: { type: "string", description: "Rule set version pin (e.g. '2026.12')." },
         configPath: { type: "string", description: "Explicit path to dsaf.config.json." },
         maxFileSize: { type: "integer", minimum: 0, description: "Skip code files larger than N bytes (0 disables the limit)." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["target"],
@@ -522,6 +537,7 @@ export const MCP_TOOL_DEFINITIONS = [
         target: { type: "string", description: "Target Git repository directory (used when diffText is omitted)." },
         diffBase: { type: "string", description: "Optional Git base reference (default: 'HEAD')." },
         diffText: { type: "string", description: "Optional raw unified diff text to classify directly." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       anyOf: [{ required: ["target"] }, { required: ["diffText"] }],
@@ -554,6 +570,7 @@ export const MCP_TOOL_DEFINITIONS = [
         base: { type: "string", description: "Baseline DESIGN.md file or directory." },
         head: { type: "string", description: "Head/current DESIGN.md file or directory." },
         rootDir: { type: "string", description: "Optional workspace root containment directory." },
+        maxFindings: { ...MAX_FINDINGS_SCHEMA_PROP },
         format: { ...FORMAT_SCHEMA_PROP },
       },
       required: ["base", "head"],

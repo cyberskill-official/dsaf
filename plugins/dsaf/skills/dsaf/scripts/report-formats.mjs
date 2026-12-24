@@ -13,9 +13,9 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { RULE_CATALOG, findGitRoot, formatMdCodeSpan, formatSarif } from "./ci-report.mjs";
+import { RULE_CATALOG, findGitRoot, formatMdCodeSpan, formatSarif, gateNotices } from "./ci-report.mjs";
 import { compileLinearGlob } from "./config.mjs";
-import { decodeSourceBytes } from "./lib/fs-safe.mjs";
+import { decodeSourceBytes, slashPath } from "./lib/fs-safe.mjs";
 import { DSAF_VERSION } from "./version.mjs";
 
 export const REPORT_FORMATS_VERSION = DSAF_VERSION;
@@ -96,7 +96,7 @@ export function compileCodeowners(codeownersText) {
 }
 
 export function ownersFor(path, codeownersText) {
-  const p = String(path || "").replace(/\\/g, "/").replace(/^(?:\/+|\.\/)+/, "");
+  const p = slashPath(String(path || "")).replace(/^(?:\/+|\.\/)+/, "");
   const rules = Array.isArray(codeownersText) ? codeownersText : compileCodeowners(codeownersText);
   for (let i = rules.length - 1; i >= 0; i--) {
     if (rules[i].match(p)) return rules[i].owners;
@@ -203,8 +203,9 @@ const JUNIT_GATING_TIERS = { floor: ["floor"], reflex: ["floor", "reflex"], fini
 /**
  * JUnit XML: one testsuite per file, one testcase per rule + location. A finding that gates the run under
  * `opts.failOn` (default "floor": Floor findings only) is a <failure>; any other finding, and any pre-existing
- * finding under --changed-lines, is a passing testcase with the message in <system-out>. With no findings, one
- * passing testcase is emitted so CI servers that reject empty result files accept it.
+ * finding under --changed-lines, is a passing testcase with the message in <system-out>. `opts.notices` (ci-report.mjs
+ * gateNotices) become testcases of a "DSAF gate" suite: an <error> for an incomplete analysis, a <failure> for a gate
+ * other than findings. With neither, one passing testcase is emitted so CI servers that reject empty files accept it.
  */
 export function formatJUnit(findings, opts = {}) {
   const safeOpts = opts ?? {};
@@ -224,9 +225,19 @@ export function formatJUnit(findings, opts = {}) {
   if (!Object.prototype.hasOwnProperty.call(JUNIT_GATING_TIERS, failOn)) throw new Error(`Invalid failOn '${safeOpts.failOn}'. Expected ${Object.keys(JUNIT_GATING_TIERS).join("|")}.`);
   const gatingTiers = JUNIT_GATING_TIERS[failOn];
   const isFailure = (r) => gatingTiers.includes(r.tier) && r.scope !== "pre-existing";
-  const failures = rows.filter(isFailure).length;
-  out.push(`<testsuites name="DSAF" tests="${rows.length || 1}" failures="${failures}">`);
-  if (rows.length === 0) {
+  const notices = safeOpts.notices || [];
+  const errors = notices.filter((n) => n.kind === "error").length;
+  const counts = (tests, failed) => `tests="${tests}" failures="${failed}"${errors > 0 ? ` errors="${errors}"` : ""}`;
+  const failures = rows.filter(isFailure).length + notices.length - errors;
+  out.push(`<testsuites name="DSAF" ${counts(rows.length + notices.length || 1, failures)}>`);
+  if (notices.length > 0) {
+    out.push(`  <testsuite name="DSAF gate" ${counts(notices.length, notices.length - errors)}>`);
+    for (const n of notices) {
+      const tag = n.kind === "error" ? "error" : "failure";
+      out.push(`    <testcase classname="DSAF gate" name="${escXml(n.id)}">`, `      <${tag} message="${escXml(n.message)}" type="dsaf/${escXml(n.id)}"/>`, "    </testcase>");
+    }
+    out.push("  </testsuite>");
+  } else if (rows.length === 0) {
     out.push('  <testsuite name="DSAF" tests="1" failures="0">', '    <testcase classname="DSAF" name="no findings"/>', "  </testsuite>");
   }
   for (const path of [...byFile.keys()].sort()) {
@@ -386,7 +397,7 @@ export function formatWcagSummaryMarkdown(wcag) {
 export function renderReportFile(kind, filePath, summary, findings, target, extra = {}) {
   const co = loadCodeowners(target);
   const failOn = extra?.failOn;
-  const opts = { repoRoot: target, runtime: Boolean(summary?.runtime), ...(co === null ? {} : { codeowners: co }), ...(failOn ? { failOn } : {}) };
+  const opts = { repoRoot: target, runtime: Boolean(summary?.runtime), ...(co === null ? {} : { codeowners: co }), ...(failOn ? { failOn } : {}), notices: gateNotices(summary?.ciVerdict, { files: summary?.files, unanalysedTargets: summary?.runtime?.unanalysedTargets }) };
   const json = (v) => JSON.stringify(v, null, 2) + "\n";
   if (kind === "junit") return formatJUnit(findings, opts);
   if (kind === "gitlab") return json(formatGitLabCodeQuality(findings, opts));
